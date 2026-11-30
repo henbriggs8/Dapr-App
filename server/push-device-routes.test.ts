@@ -12,6 +12,28 @@ import type { PushService } from "./push-service";
 
 const TOKEN = "token_abcdefghijklmnopqrstuvwxyz.0123456789";
 
+test("staging rejects both token registration routes and admin delivery before touching devices", async t => {
+  const { server, request, devices, sendCalls } = await testServer();
+  const previous = process.env.APP_ENV;
+  process.env.APP_ENV = "staging";
+  t.after(() => {
+    if (previous === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previous;
+    server.close();
+  });
+  for (const [path, actor, body] of [
+    ["/api/push-devices/register", "user", { fcmToken: TOKEN, appType: "customer", platform: "ios", environment: "development" }],
+    ["/api/user/push-token", "provider", { token: TOKEN }],
+    ["/api/admin/push/test", "admin", { userId: 7, appType: "customer", title: "Local", body: "Local" }],
+  ] as const) {
+    const response = await request(path, { method: "POST", headers: { "content-type": "application/json", "x-test-actor": actor }, body: JSON.stringify(body) });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, "PUSH_DISABLED");
+  }
+  assert.deepEqual(devices.calls, []);
+  assert.deepEqual(sendCalls, []);
+});
+
 function fakeRepository(registerError?: unknown): PushDeviceRepository & { calls: Array<{ method: string; args: unknown[] }> } {
   const calls: Array<{ method: string; args: unknown[] }> = [];
   return {

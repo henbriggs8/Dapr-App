@@ -87,7 +87,7 @@ export async function rebookWindows(reader: Reader, zip: string, duration: numbe
       and (b.is_paid or b.payment_expires_at::timestamptz > now()
         or (left(b.stripe_session_id, 3) = 'pi_' and b.slot_reservation_released_at is null))
       and bt.begins < ${start} + make_interval(mins => ${duration}::int)
-      and bt.begins + make_interval(mins => bs.duration + coalesce((
+      and greatest(bt.begins + make_interval(mins => bs.duration + coalesce((
         select sum((extra->>'durationMinutes')::int)::int from json_array_elements(
           case when json_typeof(b.add_ons) = 'array' then b.add_ons else '[]'::json end
         ) extra where extra->>'durationMinutes' ~ '^[0-9]{1,3}$'

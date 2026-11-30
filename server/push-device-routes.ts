@@ -67,9 +67,12 @@ export function registerPushDeviceRoutes(
   pushService: PushService,
   options: { providerEligible?: (userId: number) => Promise<boolean> } = {},
 ) {
+  const stagingPushDisabled = (res: Response) =>
+    res.status(503).json({ code: "PUSH_DISABLED", error: "Push registration and delivery are disabled in staging." });
   app.post("/api/push-devices/register", resolveUserFromBearer, async (req, res, next) => {
     const user = authenticatedUser(req, res);
     if (!user) return;
+    if (process.env.APP_ENV === "staging") return stagingPushDisabled(res);
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) return invalidRequest(res);
     const appType = appTypeForUser(user, parsed.data.appType);
@@ -91,6 +94,7 @@ export function registerPushDeviceRoutes(
   app.post("/api/user/push-token", resolveUserFromBearer, async (req, res, next) => {
     const user = authenticatedUser(req, res);
     if (!user) return;
+    if (process.env.APP_ENV === "staging") return stagingPushDisabled(res);
     const parsed = legacyRegisterSchema.safeParse(req.body);
     if (!parsed.success) return invalidRequest(res);
     try {
@@ -129,6 +133,7 @@ export function registerPushDeviceRoutes(
     const user = authenticatedUser(req, res);
     if (!user) return;
     if (!user.isAdmin) return res.status(403).json({ code: "ADMIN_REQUIRED", error: "Admin access required." });
+    if (process.env.APP_ENV === "staging") return stagingPushDisabled(res);
     const parsed = testSchema.safeParse(req.body);
     if (!parsed.success) return invalidRequest(res);
     try {

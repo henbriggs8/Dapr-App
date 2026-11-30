@@ -13,6 +13,19 @@ test("Firebase configuration failure is lazy and clear", () => {
   else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = original;
 });
 
+test("staging refuses Firebase before reading credentials or an existing SDK app", async t => {
+  const { initializeApp, deleteApp } = await import("firebase-admin/app");
+  const local = initializeApp({ projectId: "local-test-only" }, "staging-isolation-test");
+  const previous = process.env.APP_ENV;
+  process.env.APP_ENV = "staging";
+  t.after(async () => {
+    if (previous === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previous;
+    await deleteApp(local);
+  });
+  assert.throws(() => getFirebaseApp(), (error: unknown) => error instanceof FirebaseConfigurationError && /disabled/.test(error.message));
+});
+
 test("invalid Firebase service-account JSON fails only when delivery initializes", () => {
   const original = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON = "{not-json";

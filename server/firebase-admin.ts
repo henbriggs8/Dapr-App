@@ -1,4 +1,4 @@
-import { applicationDefault, cert, getApps, initializeApp, type App } from "firebase-admin/app";
+import { cert, getApps, initializeApp, type App } from "firebase-admin/app";
 
 export class FirebaseConfigurationError extends Error {
   constructor(message: string) {
@@ -10,6 +10,9 @@ export class FirebaseConfigurationError extends Error {
 let firebaseApp: App | undefined;
 
 export function getFirebaseApp(): App {
+  if (process.env.APP_ENV === "staging") {
+    throw new FirebaseConfigurationError("Firebase is disabled in Railway staging.");
+  }
   if (firebaseApp) return firebaseApp;
   if (getApps().length) return getApps()[0]!;
 
