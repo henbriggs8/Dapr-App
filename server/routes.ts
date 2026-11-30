@@ -981,20 +981,10 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         stripeSessionId: null
       };
 
-      const newBooking = await storage.createBooking(booking);
+      const newBooking = await storage.createBooking(booking, {
+        id: selectedTimeSlot.id, date: selectedTimeSlot.date, duration: totalDuration,
+      });
 
-      // Update time slot bookings count
-      try {
-        const timeSlot = await storage.getTimeSlotById(booking.timeSlotId);
-        if (timeSlot) {
-          await storage.updateTimeSlot(timeSlot.id, {
-            currentBookings: timeSlot.currentBookings + 1
-          });
-        }
-      } catch (error) {
-        console.error("Error updating time slot booking count:", error instanceof Error ? error.message : String(error));
-      }
-      
       // Find nearby detailers for job assignment (within 15 miles)
       if (booking.serviceLatitude && booking.serviceLongitude) {
         try {

@@ -57,10 +57,17 @@ export async function requireRebookSelection(reader: Reader, userId: number, inp
   return { address, zip, service, duration: service.duration + [...new Set(input.addOnIds)].reduce((sum, id) => sum + ADD_ONS_BY_ID[id].durationMinutes, 0) };
 }
 
-// A published window is the operations team's supply commitment. Bound that
-// capacity by approved ZIP coverage and overlapping booked/held service time.
-export async function rebookWindows(reader: Reader, zip: string, duration: number, vehicleId: number, slotId?: number) {
-  const start = sql`((${timeSlots.date} || ' ' || ${timeSlots.startTime})::timestamp AT TIME ZONE 'America/Phoenix')`;
+// All scheduled writers take this lock before reading overlapping bookings. A slot
+// row lock alone cannot serialize two different windows served by the same pro.
+export const scheduledCapacityLock = sql`select pg_advisory_xact_lock(61427, 1)`;
+const scheduledStart = sql`((${timeSlots.date} || ' ' || ${timeSlots.startTime})::timestamp at time zone 'America/Phoenix')`;
+
+export function scheduledProviderCapacity(
+  zip: string | undefined, duration: number, vehicleId: number | null, checkout: "repeat" | "standard",
+) {
+  // Standard checkout keeps its published-slot policy whenever no repeat booking
+  // is using the overlapping supply. The ordinary per-slot limit always applies.
+  const noRepeat = checkout === "standard" ? sql`count(q.rebooking) = 0 or` : sql``;
   const coveringPros = sql`(
     select distinct u.id from users u
     join provider_application_setup s on s.user_id = u.id
@@ -69,36 +76,42 @@ export async function rebookWindows(reader: Reader, zip: string, duration: numbe
       and a.application_status = 'active_provider' and s.service_area_confirmed_at is not null
       and (case when extract(isodow from ${timeSlots.date}::date) in (6, 7)
         then a.available_weekends else a.available_weekdays end)
-      and ${zip} = any(s.service_area_zip_codes)
+      and ${zip ?? ""} = any(s.service_area_zip_codes)
       and a.id = (select max(latest.id) from provider_applications latest where latest.user_id = u.id)
   )`;
   // Unassigned scheduled work draws from the shared pool. Counting it
   // conservatively prevents offering the same provider in overlapping windows.
-  const canServe = sql`(
-    select count(*) filter (where b.vehicle_id = ${vehicleId}) = 0
+  return sql`(
+    select ${noRepeat} (count(*) filter (where b.vehicle_id = ${vehicleId}) = 0
       and count(*) filter (where b.provider_id is null or b.provider_id in ${coveringPros})
-          < (select count(*) from ${coveringPros} as coverage)
+          < (select count(*) from ${coveringPros} as coverage))
     from bookings b left join time_slots t on t.id = b.time_slot_id
+    left join booking_quotes q on q.id = b.quote_id
     join services bs on bs.id = b.service_id
     cross join lateral (select case when t.id is not null
       then ((t.date || ' ' || t.start_time)::timestamp at time zone 'America/Phoenix')
-      else now() end as begins) bt
+      else statement_timestamp() end as begins) bt
     where b.status in ('pending','awaiting_payment','payment_pending','scheduled','matching','confirmed','assigned','accepted','on_the_way','arrived','in_progress')
-      and (b.is_paid or b.payment_expires_at::timestamptz > now()
-        or (left(b.stripe_session_id, 3) = 'pi_' and b.slot_reservation_released_at is null))
-      and bt.begins < ${start} + make_interval(mins => ${duration}::int)
+      and (b.is_paid or b.payment_expires_at::timestamptz > statement_timestamp()
+        or (left(b.stripe_session_id, 3) = 'pi_' and b.slot_reservation_released_at is null)
+        or (b.quote_id is null and t.id is not null and b.status = 'pending'
+          and b.payment_status = 'pending' and b.slot_reservation_released_at is null))
+      and bt.begins < ${scheduledStart} + make_interval(mins => ${duration}::int)
       and greatest(bt.begins + make_interval(mins => bs.duration + coalesce((
         select sum((extra->>'durationMinutes')::int)::int from json_array_elements(
           case when json_typeof(b.add_ons) = 'array' then b.add_ons else '[]'::json end
         ) extra where extra->>'durationMinutes' ~ '^[0-9]{1,3}$'
       ),0)), case when b.estimated_completion_time ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-        then b.estimated_completion_time::timestamptz end) > ${start}
+        then b.estimated_completion_time::timestamptz end) > ${scheduledStart}
   )`;
+}
+
+export async function rebookWindows(reader: Reader, zip: string, duration: number, vehicleId: number, slotId?: number) {
   return reader.select().from(timeSlots).where(and(
     slotId === undefined ? undefined : eq(timeSlots.id, slotId),
     eq(timeSlots.isPublished, true), eq(timeSlots.isAvailable, true),
-    lt(timeSlots.currentBookings, timeSlots.maxBookings), gt(start, sql`now()`),
-    canServe,
+    lt(timeSlots.currentBookings, timeSlots.maxBookings), gt(scheduledStart, sql`statement_timestamp()`),
+    scheduledProviderCapacity(zip, duration, vehicleId, "repeat"),
   )).orderBy(asc(timeSlots.date), asc(timeSlots.startTime), asc(timeSlots.id)).limit(slotId === undefined ? 100 : 1);
 }
 

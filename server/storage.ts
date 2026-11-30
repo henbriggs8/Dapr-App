@@ -1,3 +1,5 @@
+import { scheduledCapacityLock, scheduledProviderCapacity, serviceZip } from "./rebooking";
+import { NativeContractError } from "./native-contract-error";
 import { CANONICAL_SERVICE_CATALOG } from "@shared/service-catalog";
 import connectPgSimple from "connect-pg-simple";
 import { pool } from "./db";
@@ -62,6 +64,8 @@ function generateReferralCode(): string {
 // Keep selection, API policy, and empty-staging initialization in sync.
 export const TIER_SEEDS: InsertService[] = CANONICAL_SERVICE_CATALOG.map(tier => ({ ...tier }));
 
+type BookingWindow = Pick<TimeSlot, "id" | "date"> & { duration: number };
+
 export interface IStorage {
   initialize(): Promise<void>;
   getUser(id: number): Promise<User | undefined>;
@@ -73,7 +77,7 @@ export interface IStorage {
   deleteUser(id: number): Promise<void>;
   getProviders(): Promise<User[]>;
   getAllUsers(): Promise<User[]>;
-  createBooking(booking: InsertBooking): Promise<Booking>;
+  createBooking(booking: InsertBooking, window?: BookingWindow): Promise<Booking>;
   getBookingById(id: number): Promise<Booking | undefined>;
   getUserBookings(userId: number): Promise<Booking[]>;
   findRecentUnpaidBooking(userId: number, serviceId: number): Promise<Booking | undefined>;
@@ -486,7 +490,11 @@ export class MemStorage implements IStorage {
     return Array.from(this.users.values()).filter((user) => user.isProvider);
   }
 
-  async createBooking(booking: InsertBooking): Promise<Booking> {
+  async createBooking(booking: InsertBooking, window?: BookingWindow): Promise<Booking> {
+    const slot = window && this.timeSlots.get(window.id);
+    if (window && (!slot || !slot.isAvailable || slot.date !== window.date || slot.currentBookings >= slot.maxBookings)) {
+      throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The selected time slot is no longer available.");
+    }
     const id = this.currentBookingId++;
     const newBooking: Booking = {
       id,
@@ -554,6 +562,7 @@ export class MemStorage implements IStorage {
       providerNotes: booking.providerNotes ?? null,
       bookingRef: (() => { const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let r='DAPR-'; for(let i=0;i<6;i++) r+=c[Math.floor(Math.random()*c.length)]; return r; })(),
     };
+    if (slot) slot.currentBookings++;
     this.bookings.set(id, newBooking);
     return newBooking;
   }
@@ -1745,11 +1754,20 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(users).where(eq(users.isProvider, true));
   }
 
-  async createBooking(booking: InsertBooking): Promise<Booking> {
+  async createBooking(booking: InsertBooking, window?: BookingWindow): Promise<Booking> {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let ref = 'DAPR-';
     for (let i = 0; i < 6; i++) ref += chars[Math.floor(Math.random() * chars.length)];
     return await db.transaction(async (tx) => {
+      if (window) {
+        await tx.execute(scheduledCapacityLock);
+        const [reserved] = await tx.update(timeSlots).set({ currentBookings: sql`${timeSlots.currentBookings} + 1` })
+          .where(and(eq(timeSlots.id, window.id), eq(timeSlots.date, window.date), eq(timeSlots.isAvailable, true),
+            lt(timeSlots.currentBookings, timeSlots.maxBookings),
+            scheduledProviderCapacity(serviceZip(booking.serviceLocation), window.duration, booking.vehicleId ?? null, "standard")))
+          .returning({ id: timeSlots.id });
+        if (!reserved) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The selected time slot is no longer available.");
+      }
       const [availableReferral] = await tx
         .select()
         .from(referrals)

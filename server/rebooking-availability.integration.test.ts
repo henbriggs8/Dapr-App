@@ -30,15 +30,19 @@ try {
   }
   const a = await customer("window_owner_a");
   const b = await customer("window_owner_b");
-  const [pro] = await db.insert(users).values({ username: "window_pro", password: "local-only", isProvider: true }).returning();
-  const [application] = await db.insert(providerApplications).values({
-    userId: pro.id, applicationStatus: "active_provider", availableWeekdays: true, availableWeekends: false,
-    createdAt: now, updatedAt: now,
-  }).returning();
-  await db.insert(providerApplicationSetup).values({
-    userId: pro.id, applicationId: application.id, serviceAreaRegion: "Gilbert", serviceAreaZipCodes: ["85234"],
-    maxTravelRadius: 15, serviceAreaConfirmedAt: now, createdAt: now, updatedAt: now,
-  });
+  async function provider(username: string, weekends: boolean) {
+    const [user] = await db.insert(users).values({ username, password: "local-only", isProvider: true }).returning();
+    const [application] = await db.insert(providerApplications).values({
+      userId: user.id, applicationStatus: "active_provider", availableWeekdays: true, availableWeekends: weekends,
+      createdAt: now, updatedAt: now,
+    }).returning();
+    await db.insert(providerApplicationSetup).values({
+      userId: user.id, applicationId: application.id, serviceAreaRegion: "Gilbert", serviceAreaZipCodes: ["85234"],
+      maxTravelRadius: 15, serviceAreaConfirmedAt: now, createdAt: now, updatedAt: now,
+    });
+    return { user, application };
+  }
+  const { user: pro, application } = await provider("window_pro", false);
 
   async function window(date: string, startTime: string, endTime: string, maxBookings = 2) {
     const [slot] = await db.insert(timeSlots).values({ date, startTime, endTime, maxBookings, isAvailable: true, isPublished: true }).returning();
@@ -90,24 +94,35 @@ try {
   await db.update(timeSlots).set({ currentBookings: future.maxBookings }).where(eq(timeSlots.id, future.id));
   assert(!(await ids()).includes(future.id), "a full published slot is excluded");
 
-  async function quote(owner: typeof a, slot: typeof morning, source: "home" | "history") {
-    return createNativeQuote(owner.user.id, randomUUID(), {
-      serviceId: wash.id, vehicleId: owner.car.id, fulfillmentMode: "scheduled", timeSlotId: slot.id,
+  type Checkout = "home" | "history" | "standard" | "legacy";
+  async function prepare(owner: typeof a, slot: typeof morning, checkout: Checkout, service = wash) {
+    if (checkout === "legacy") {
+      return () => storage.createBooking({
+        userId: owner.user.id, vehicleId: owner.car.id, serviceId: service.id, timeSlotId: slot.id,
+        date: slot.date, time: slot.startTime, serviceLocation: owner.address.address, serviceLocationType: "home",
+        priceTier: "basic", timestamp: now, status: "pending", paymentStatus: "pending", isPaid: false,
+        serviceDuration: service.duration,
+      }, { id: slot.id, date: slot.date, duration: service.duration });
+    }
+    const context = checkout === "standard" ? undefined :
+      { sourceBookingId: owner.source.id, addressId: owner.address.id, source: checkout };
+    const quote = await createNativeQuote(owner.user.id, randomUUID(), {
+      serviceId: service.id, vehicleId: owner.car.id, fulfillmentMode: "scheduled", timeSlotId: slot.id,
       date: slot.date, time: slot.startTime, serviceLocation: owner.address.address, serviceLocationType: "home",
       applyReferralCredits: false,
-    }, { sourceBookingId: owner.source.id, addressId: owner.address.id, source });
+    }, context);
+    return () => createBookingFromQuote(owner.user.id, quote.id, randomUUID());
   }
 
-  async function compete(first: typeof morning, second: typeof morning) {
-    const quotes = await Promise.all([quote(a, first, "home"), quote(b, second, "history")]);
+  async function compete(first: typeof morning, second: typeof morning, other: Checkout = "history", service = wash) {
+    const [one, two] = await Promise.all([prepare(a, first, "home", service), prepare(b, second, other)]);
     // Hold the inventory lock until PostgreSQL can see both reservations queued on it.
     const gate = await pool.connect();
     let attempts: Promise<PromiseSettledResult<Awaited<ReturnType<typeof createBookingFromQuote>>>[]>;
     try {
       await gate.query("begin");
       await gate.query("select pg_advisory_xact_lock(61427, 1)");
-      attempts = Promise.allSettled([createBookingFromQuote(a.user.id, quotes[0].id, randomUUID()),
-        createBookingFromQuote(b.user.id, quotes[1].id, randomUUID())]);
+      attempts = Promise.allSettled([one(), two()]);
       let queued = 0;
       const deadline = Date.now() + 10000;
       while (queued < 2 && Date.now() < deadline) {
@@ -133,6 +148,42 @@ try {
   const left = await window("2099-01-13", "09:00", "09:30");
   const right = await window("2099-01-13", "09:15", "09:45");
   await compete(left, right);
+  // A 90-minute repeat and a regular wash in the next published slot need the same pro.
+  for (const [index, channel] of (["standard", "legacy"] as const).entries()) {
+    const day = (offset: number) => `2099-02-${String(1 + index * 4 + offset).padStart(2, "0")}`;
+    await compete(await window(day(0), "09:00", "09:30"), await window(day(0), "09:30", "10:00"), channel, detail);
+    for (const [offset, repeatFirst] of [[1, true], [2, false]] as const) {
+      const early = await window(day(offset), "09:00", "09:30");
+      const late = await window(day(offset), "09:30", "10:00");
+      const repeat = await prepare(a, early, "history", detail);
+      const regular = await prepare(b, late, channel);
+      const [first, second] = repeatFirst ? [repeat, regular] : [regular, repeat];
+      await first();
+      await assert.rejects(second(), { code: "TIME_SLOT_UNAVAILABLE" });
+      const rows = await Promise.all([storage.getTimeSlotById(early.id), storage.getTimeSlotById(late.id)]);
+      assert.equal(rows.reduce((n, slot) => n + slot!.currentBookings, 0), 1);
+    }
+  }
+  await provider("window_pro_2", true);
+  const early = await window("2099-02-10", "09:00", "09:30");
+  const late = await window("2099-02-10", "09:30", "10:00");
+  const repeat = await prepare(a, early, "home", detail);
+  const regular = await prepare(b, late, "standard");
+  await repeat();
+  await regular();
+  assert.equal((await storage.getTimeSlotById(late.id))?.currentBookings, 1);
+  // A failed legacy booking insert must roll back the preceding slot increment.
+  const key = randomUUID();
+  await db.update(bookings).set({ bookingIdempotencyKey: key }).where(eq(bookings.id, a.source.id));
+  const retrySlot = await window("2099-02-11", "09:00", "09:30", 1);
+  await assert.rejects(storage.createBooking({
+    userId: a.user.id, vehicleId: a.car.id, serviceId: wash.id, timeSlotId: retrySlot.id, date: retrySlot.date,
+    time: retrySlot.startTime, serviceLocation: a.address.address, serviceLocationType: "home",
+    priceTier: "basic", timestamp: now, bookingIdempotencyKey: key,
+  }, { id: retrySlot.id, date: retrySlot.date, duration: wash.duration }),
+  (error: Error & { cause?: { code?: string } }) => error.cause?.code === "23505");
+  assert.equal((await storage.getTimeSlotById(retrySlot.id))?.currentBookings, 0);
+  console.log("PASS mixed native, legacy and repeat reservations in both orders, simultaneous contenders and two-provider supply");
   console.log("PASS earliest and selected windows, Phoenix time, coverage, capacity, durations and two-customer reservation races");
 } finally {
   await pool.end();

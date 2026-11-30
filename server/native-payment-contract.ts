@@ -1,4 +1,4 @@
-import { requireRebookSelection, rebookWindows, type RebookingContext } from "./rebooking";
+import { requireRebookSelection, rebookWindows, scheduledCapacityLock, scheduledProviderCapacity, serviceZip, type RebookingContext } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
@@ -256,6 +256,7 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
       const [booking] = await tx.select().from(bookings).where(eq(bookings.id, quote.bookingId)).limit(1);
       if (booking) return booking;
     }
+    if (quote.fulfillmentMode === "scheduled") await tx.execute(scheduledCapacityLock);
     if (new Date(quote.expiresAt).getTime() <= Date.now()) throw new NativeContractError(410, "QUOTE_EXPIRED", "Quote has expired.");
 
     const catalog = await tx.select().from(services).orderBy(asc(services.id));
@@ -264,9 +265,6 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
 
     const now = new Date();
     if (quote.rebooking) {
-      // Serialize overlapping rebook inventory across customers, including
-      // adjacent published windows served by the same coverage pool.
-      await tx.execute(sql`select pg_advisory_xact_lock(61427, 1)`);
       const addOnIds = z.array(z.string()).parse(quote.addOnIds);
       const { address, zip, duration } = await requireRebookSelection(tx, userId, {
         ...quote.rebooking, vehicleId: quote.vehicleId, serviceId: quote.serviceId, addOnIds,
@@ -302,6 +300,8 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
         eq(timeSlots.isPublished, true),
         eq(timeSlots.isAvailable, true),
         lt(timeSlots.currentBookings, timeSlots.maxBookings),
+        quote.rebooking ? undefined : scheduledProviderCapacity(serviceZip(quote.serviceLocation),
+          service.duration + resolveBookingAddOns(quote.addOnIds).addOnDurationMinutes, quote.vehicleId, "standard"),
       )).returning();
       if (!slot) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The selected time slot is no longer available.");
       slotReservedAt = now.toISOString();
