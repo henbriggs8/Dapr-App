@@ -452,6 +452,10 @@ function PushNotificationSetup() {
       try {
         const { Capacitor } = await import("@capacitor/core");
         if (!Capacitor.isNativePlatform()) return;
+        // A legacy Capacitor build can also be pointed at the Railway staging API.
+        const stagingHost = "dapr-app-staging.up.railway.app";
+        const apiURL = new URL(import.meta.env.VITE_API_BASE_URL || window.location.href, window.location.href);
+        if (apiURL.hostname === stagingHost || window.location.hostname === stagingHost) return;
         const { PushNotifications } = await import("@capacitor/push-notifications");
         const permResult = await PushNotifications.requestPermissions();
         if (permResult.receive !== "granted") return;
