@@ -1,3 +1,4 @@
+import { getRebookingOptions, rebookingContextSchema, rebookingEventSchema } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { bookableServices, catalogService } from "@shared/service-catalog";
 import { loadBookingServiceSubtotals } from "./booking-compensation";
@@ -19,7 +20,7 @@ import { clerkClient } from "@clerk/clerk-sdk-node";
 import fs from "fs";
 import path from "path";
 import { canAccessBookingTracking, canMutateAssignedBooking, isAllowedProviderStage, isAllowedProviderStatusTransition, serializeAvailableJob, serializePublicProvider, unknownAddOnIds } from "./booking-route-safety";
-import { attachNativePaymentIntent, confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, markNativeBookingPaid, NativeContractError, nativePaymentStatus, redeemFreeWashCreditBooking, refundReferralCreditsForFailedPayment, serializeQuote } from "./native-payment-contract";
+import { reconcileExpiredRebooks, attachNativePaymentIntent, confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, markNativeBookingPaid, NativeContractError, nativePaymentStatus, redeemFreeWashCreditBooking, refundReferralCreditsForFailedPayment, serializeQuote } from "./native-payment-contract";
 import { getAsapAvailability } from "./asap-availability";
 import { publishTimeSlotCapacity, TimeSlotCapacityConflictError, unpublishTimeSlotCapacity } from "./time-slot-capacity";
 import { approveVehicleVerification, registerProviderVerificationRoutes } from "./provider-verification-routes";
@@ -250,7 +251,16 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   });
   const notifyBookingCustomer = createBookingNotifier(pushService);
   void runPaidBookingNotificationDispatch().catch(error => console.error("[notification] Initial outbox pass failed:", error));
+  let reconcilingHolds = false;
+  let lastHoldId = 0;
   const dispatchTimer = setInterval(() => {
+    if (!reconcilingHolds) {
+      reconcilingHolds = true;
+      void reconcileExpiredRebooks(lastHoldId)
+        .then(cursor => { lastHoldId = cursor; })
+        .catch(() => { console.error("[Rebooking] Could not reconcile expired reservations"); })
+        .finally(() => { reconcilingHolds = false; });
+    }
     void runPaidBookingNotificationDispatch().catch(error => console.error("[notification] Outbox retry pass failed:", error));
   }, 60_000).unref();
   const sessionMiddleware = setupAuth(app, storage, verifyToken);
@@ -665,10 +675,28 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     }
   });
 
-  app.post("/api/quotes", resolveUserFromBearer, async (req, res) => {
+  app.post("/api/rebooking/options", resolveUserFromBearer, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     try {
-      const quote = await createNativeQuote(req.user.id, requireIdempotencyKey(req), req.body);
+      return res.set("Cache-Control", "no-store").json(await getRebookingOptions(req.user.id, req.body));
+    } catch (error) {
+      return nativeContractError(res, error);
+    }
+  });
+
+  app.post("/api/rebooking/events", resolveUserFromBearer, (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    const event = rebookingEventSchema.safeParse(req.body);
+    if (!event.success) return res.sendStatus(400);
+    console.info("[Rebooking]", JSON.stringify(event.data));
+    return res.sendStatus(204);
+  });
+
+  app.post(["/api/quotes", "/api/rebooking/quotes"], resolveUserFromBearer, async (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    try {
+      const context = req.path === "/api/rebooking/quotes" ? rebookingContextSchema.parse(req.body?.rebooking) : undefined;
+      const quote = await createNativeQuote(req.user.id, requireIdempotencyKey(req), req.body, context);
       return res.status(201).json(serializeQuote(quote));
     } catch (error) {
       return nativeContractError(res, error);
@@ -732,7 +760,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
           throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "This payment attempt is closed; create a new quote and booking.");
         }
         if (disposition === "reusable" && existing.client_secret) {
-          return res.json({ bookingId, paymentIntentId: existing.id, clientSecret: existing.client_secret, amountCents: existing.amount, currency: existing.currency, paymentStatus: booking.paymentStatus });
+          return res.json({ bookingId, paymentIntentId: existing.id, intentStatus: existing.status, clientSecret: existing.client_secret, amountCents: existing.amount, currency: existing.currency, paymentStatus: booking.paymentStatus });
         }
         throw new NativeContractError(409, "PAYMENT_INTENT_UNAVAILABLE", "The existing payment is still resolving. Check its status before trying again.");
       }
@@ -740,7 +768,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       const { createNativePaymentSheetIntent, isMissingStripeCustomerError, stripeEnvironment } = await import("./payment-service");
       let intent;
       try {
-        intent = await createNativePaymentSheetIntent({ bookingId, amountCents, customerId, idempotencyKey: `native:${bookingId}:${idempotencyKey}` });
+        intent = await createNativePaymentSheetIntent({ bookingId, amountCents, customerId, idempotencyKey: `native:${bookingId}:payment` });
       } catch (error) {
         if (!customerId || !isMissingStripeCustomerError(error)) {
           console.error("[Stripe] Native PaymentIntent creation failed", {
@@ -764,7 +792,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
             bookingId,
             amountCents,
             customerId: recoveredCustomerId,
-            idempotencyKey: `native:${bookingId}:${idempotencyKey}:customer-recovery`,
+            idempotencyKey: `native:${bookingId}:payment:customer-recovery`,
           });
         } catch (recoveryError) {
           console.error("[Stripe] PaymentIntent creation failed after stale customer recovery", {
@@ -2279,6 +2307,25 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       };
 
       try {
+        if (event.type === "payment_intent.succeeded" || event.type === "payment_intent.canceled" || event.type === "payment_intent.payment_failed") {
+          const intent = event.data.object;
+          if (intent.metadata.contract === "native_payment_sheet_v1") {
+            const bookingId = Number(intent.metadata.bookingId);
+            if (!Number.isSafeInteger(bookingId) || bookingId <= 0) return res.sendStatus(400);
+            const booking = await storage.getBookingById(bookingId);
+            if (!booking) return res.sendStatus(404);
+            // Stripe may deliver before the API finishes attaching the intent.
+            if (!booking.stripeSessionId) return res.sendStatus(503);
+            const owner = await storage.getUser(booking.userId);
+            const { validateNativePaymentIntent } = await import("./payment-service");
+            const checked = validateNativePaymentIntent(intent, { paymentIntentId: booking.stripeSessionId,
+              bookingId, amountCents: booking.amount ?? Math.round((booking.totalPrice ?? 0) * 100),
+              currency: "usd", customerId: owner?.stripeCustomerId ?? null });
+            if (!checked.valid) return res.sendStatus(409);
+            // A declined card remains retryable on this same intent.
+            if (event.type === "payment_intent.payment_failed") return res.sendStatus(200);
+          }
+        }
         if (event.type === 'payment_intent.succeeded') {
           const intent = event.data.object as import('stripe').Stripe.PaymentIntent;
           const bookingId = intent.metadata?.bookingId ? parseInt(intent.metadata.bookingId) : null;
@@ -2907,8 +2954,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     return false;
   }
 
-  app.get('/api/payment-methods', async (req, res) => {
-    if (!await resolveUserFromRequest(req)) return res.sendStatus(401);
+  app.get('/api/payment-methods', resolveUserFromBearer, async (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    res.set('Cache-Control', 'no-store');
     try {
       // Use the unified resolver so existing Clerk-linked users without a populated
       // users.stripe_customer_id still see their saved cards on first load.

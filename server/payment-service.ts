@@ -40,6 +40,10 @@ export async function createNativePaymentSheetIntent(input: {
   return { paymentIntentId: intent.id, clientSecret: intent.client_secret, amountCents: intent.amount };
 }
 
+export async function cancelExpiredNativeIntent(intentId: string) {
+  return stripe.paymentIntents.cancel(intentId, {}, { idempotencyKey: `native:expire:${intentId}` });
+}
+
 export async function retrievePaymentSheetIntent(paymentIntentId: string) {
   return stripe.paymentIntents.retrieve(paymentIntentId);
 }
@@ -86,7 +90,7 @@ export function nativePaymentIntentDisposition(
 ): NativePaymentIntentDisposition {
   if (intent.status === "succeeded") return "paid";
   if (intent.status === "canceled") return "closed";
-  if (intent.client_secret) return "reusable";
+  if (intent.client_secret && ["requires_payment_method", "requires_confirmation", "requires_action"].includes(intent.status)) return "reusable";
   return "unavailable";
 }
 

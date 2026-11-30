@@ -93,6 +93,13 @@
           "primary": true
         },
         {
+          "name": "rebooking",
+          "type": "jsonb",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
           "name": "user_id",
           "type": "integer",
           "notNull": true,

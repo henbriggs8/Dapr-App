@@ -1,4 +1,4 @@
-import { pgTable, text, serial, integer, boolean, doublePrecision, json, timestamp, uniqueIndex, index, check, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, integer, boolean, doublePrecision, json, jsonb, timestamp, uniqueIndex, index, check, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
@@ -211,6 +211,7 @@ export const notificationEvents = pgTable("notification_events", {
 
 export const bookingQuotes = pgTable("booking_quotes", {
   id: text("id").primaryKey(),
+  rebooking: jsonb("rebooking").$type<{ sourceBookingId: number; addressId: number; source: "home" | "history"; windowEndTime?: string; promoCode?: string }>(),
   userId: integer("user_id").notNull(),
   idempotencyKey: text("idempotency_key").notNull(),
   requestFingerprint: text("request_fingerprint").notNull(),

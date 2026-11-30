@@ -18,6 +18,7 @@ if (count.rows[0].count !== 0) { await pool.end(); throw new Error('Refusing a n
 const root = new URL('../', import.meta.url);
 const files = (await readdir(new URL('../server/', import.meta.url))).filter(n => n.endsWith('.integration.test.ts')).sort();
 const schema = await Promise.all(['0000_staging_baseline.sql', '0001_runtime_invariants.sql'].map(n => readFile(new URL(`../staging/migrations/${n}`, import.meta.url), 'utf8')));
+schema.push(await readFile(new URL('../migrations/0013_rebooking_quotes.sql', import.meta.url), 'utf8'));
 const scratch = await mkdtemp(join(tmpdir(), 'dapr-database-fixtures-'));
 await writeFile(join(scratch, 'synthetic.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...new Array(64).fill(0)]));
 await writeFile(join(scratch, 'synthetic.mp4'), Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypisom'), Buffer.alloc(64)]));

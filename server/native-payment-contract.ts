@@ -1,3 +1,4 @@
+import { requireRebookSelection, rebookWindows, type RebookingContext } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
@@ -138,10 +139,10 @@ export function serializeQuote(quote: NativeQuote) {
   };
 }
 
-export async function createNativeQuote(userId: number, idempotencyKey: string, raw: unknown) {
+export async function createNativeQuote(userId: number, idempotencyKey: string, raw: unknown, rebooking?: RebookingContext) {
   const input = nativeQuoteRequestSchema.parse(raw);
   const promo = resolvePromoCode(input.promoCode);
-  const requestFingerprint = fingerprint(input);
+  const requestFingerprint = fingerprint(rebooking ? { input, rebooking } : input);
   const catalog = await db.select().from(services).orderBy(asc(services.id));
   const service = catalog.find(s => s.id === input.serviceId);
   requireBookableService(service, catalog);
@@ -156,9 +157,21 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
     return withPromoMetadata(existing, promo);
   }
 
+  if (rebooking) {
+    if (input.fulfillmentMode !== "scheduled") throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "Choose a published appointment.");
+    const { address, zip, duration } = await requireRebookSelection(db, userId, { ...input, ...rebooking });
+    if (input.serviceLocation !== address.address) throw new NativeContractError(409, "ADDRESS_CHANGED", "Your saved address changed. Review it again.");
+    input.serviceLocationType = address.label === "home" || address.label === "work" ? address.label : "other";
+    input.serviceLatitude = input.serviceLongitude = null;
+    if (!(await rebookWindows(db, zip, duration, input.vehicleId, input.timeSlotId)).length) {
+      throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "That window is no longer available for this address.");
+    }
+  }
+
   const [vehicle] = await db.select().from(vehicles).where(eq(vehicles.id, input.vehicleId)).limit(1);
   if (!vehicle || vehicle.userId !== userId) throw new NativeContractError(403, "VEHICLE_ACCESS_DENIED", "Vehicle does not belong to this account.");
   let timeSlotId: number | null = null;
+  let windowEndTime: string | undefined;
   let quoteDate: string;
   let quoteTime: string;
   if (input.fulfillmentMode === "scheduled") {
@@ -169,6 +182,7 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
     if (slot.date !== input.date) throw new NativeContractError(400, "SLOT_DATE_MISMATCH", "The selected time slot does not match the booking date.");
     if (slot.startTime !== input.time) throw new NativeContractError(400, "SLOT_TIME_MISMATCH", "The selected time slot does not match the booking time.");
     timeSlotId = input.timeSlotId;
+    windowEndTime = slot.endTime;
     quoteDate = input.date;
     quoteTime = input.time;
   } else {
@@ -211,6 +225,7 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
   } = discountCalculation;
   const now = new Date();
   const [quote] = await db.insert(bookingQuotes).values({
+    rebooking: rebooking ? { ...rebooking, windowEndTime, promoCode: promo?.code } : null,
     id: randomUUID(), userId, idempotencyKey, requestFingerprint,
     serviceId: input.serviceId, timeSlotId, vehicleId: input.vehicleId,
     serviceLocation: input.serviceLocation, serviceLocationType: input.serviceLocationType,
@@ -220,8 +235,11 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
     subtotalCents, referralDiscountCents, referralCreditAppliedCents, totalAmountCents,
     fulfillmentMode: input.fulfillmentMode,
     createdAt: now.toISOString(), expiresAt: new Date(now.getTime() + QUOTE_TTL_MS).toISOString(),
-  }).returning();
-  return withPromoMetadata(quote, promo);
+  }).onConflictDoNothing({ target: [bookingQuotes.userId, bookingQuotes.idempotencyKey] }).returning();
+  if (quote) return withPromoMetadata(quote, promo);
+  const [winner] = await db.select().from(bookingQuotes).where(and(eq(bookingQuotes.userId, userId), eq(bookingQuotes.idempotencyKey, idempotencyKey)));
+  if (!winner || winner.requestFingerprint !== requestFingerprint) throw new NativeContractError(409, "IDEMPOTENCY_CONFLICT", "Checkout details changed. Refresh the quote.");
+  return withPromoMetadata(winner, promo);
 }
 
 export async function createBookingFromQuote(userId: number, quoteId: string, idempotencyKey: string): Promise<Booking> {
@@ -245,6 +263,32 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
     requireBookableService(service, catalog);
 
     const now = new Date();
+    if (quote.rebooking) {
+      // Serialize overlapping rebook inventory across customers, including
+      // adjacent published windows served by the same coverage pool.
+      await tx.execute(sql`select pg_advisory_xact_lock(61427, 1)`);
+      const addOnIds = z.array(z.string()).parse(quote.addOnIds);
+      const { address, zip, duration } = await requireRebookSelection(tx, userId, {
+        ...quote.rebooking, vehicleId: quote.vehicleId, serviceId: quote.serviceId, addOnIds,
+      });
+      if (address.address !== quote.serviceLocation) throw new NativeContractError(409, "ADDRESS_CHANGED", "Your address changed. Review a new quote.");
+      const subtotal = Math.round((service.price + resolveBookingAddOns(addOnIds).addOnTotal) * 100);
+      const promo = resolvePromoCode(quote.rebooking.promoCode);
+      if (subtotal !== quote.subtotalCents || (promo && applyPromoCode(promo, subtotal).totalAmountCents !== quote.totalAmountCents)) {
+        throw new NativeContractError(409, "QUOTE_STALE", "The current price changed. Review the new total.");
+      }
+      if (quote.timeSlotId == null) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "Choose a published window.");
+      const [slot] = await rebookWindows(tx, zip, duration, quote.vehicleId, quote.timeSlotId);
+      if (!slot || slot.date !== quote.date || slot.startTime !== quote.time || slot.endTime !== quote.rebooking.windowEndTime) {
+        throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "That window is no longer available. Choose another time.");
+      }
+      const [duplicate] = await tx.select({ id: bookings.id }).from(bookings).where(and(
+        eq(bookings.userId, userId), eq(bookings.vehicleId, quote.vehicleId), eq(bookings.timeSlotId, quote.timeSlotId),
+        sql`${bookings.status} in ('pending','awaiting_payment','payment_pending','scheduled','confirmed','matching','assigned','accepted','on_the_way','arrived','in_progress')`,
+        sql`(${bookings.isPaid} or ${bookings.paymentExpiresAt}::timestamptz > now() or (left(${bookings.stripeSessionId}, 3) = 'pi_' and ${bookings.slotReservationReleasedAt} is null))`,
+      )).limit(1);
+      if (duplicate) throw new NativeContractError(409, "DUPLICATE_APPOINTMENT", "This vehicle already has a booking for this window.");
+    }
     let slotReservedAt: string | null = null;
     if (quote.fulfillmentMode === "scheduled") {
       if (quote.timeSlotId == null) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The scheduled quote has no time slot.");
@@ -254,6 +298,7 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
         currentBookings: sql`${timeSlots.currentBookings} + 1`,
       }).where(and(
         eq(timeSlots.id, quote.timeSlotId),
+        quote.rebooking ? and(eq(timeSlots.date, quote.date), eq(timeSlots.startTime, quote.time), eq(timeSlots.endTime, quote.rebooking.windowEndTime!)) : undefined,
         eq(timeSlots.isPublished, true),
         eq(timeSlots.isAvailable, true),
         lt(timeSlots.currentBookings, timeSlots.maxBookings),
@@ -325,13 +370,26 @@ export async function refundReferralCreditsForFailedPayment(bookingId: number, p
   });
 }
 
+// Enter through the same Stripe reconciliation used by customer status polling.
+// An abandoned checkout releases its capacity only once its intent is safe to close.
+export async function reconcileExpiredRebooks(afterId = 0) {
+  const pending = await db.select({ id: bookings.id, userId: bookings.userId }).from(bookings)
+    .innerJoin(bookingQuotes, eq(bookings.quoteId, bookingQuotes.id)).where(and(
+      sql`${bookingQuotes.rebooking} is not null`, eq(bookings.isPaid, false), eq(bookings.status, "awaiting_payment"),
+      isNull(bookings.slotReservationReleasedAt), gt(bookings.id, afterId),
+      lt(bookings.paymentExpiresAt, new Date().toISOString()),
+    )).orderBy(asc(bookings.id)).limit(20);
+  for (const row of pending) await nativePaymentStatus(row.userId, row.id);
+  return pending.length === 20 ? pending[pending.length - 1].id : 0;
+}
+
 export async function nativePaymentStatus(userId: number, bookingId: number) {
   let [booking] = await db.select().from(bookings).where(and(eq(bookings.id, bookingId), eq(bookings.userId, userId))).limit(1);
   if (!booking) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
   if (!booking.isPaid && booking.stripeSessionId?.startsWith("pi_")) {
     let succeededIntentId: string | undefined;
     try {
-      const { nativePaymentIntentDisposition, retrievePaymentSheetIntent, validateNativePaymentIntent } = await import("./payment-service");
+      const { cancelExpiredNativeIntent, nativePaymentIntentDisposition, retrievePaymentSheetIntent, validateNativePaymentIntent } = await import("./payment-service");
       const intent = await retrievePaymentSheetIntent(booking.stripeSessionId);
       const [owner] = await db.select({ stripeCustomerId: users.stripeCustomerId }).from(users).where(eq(users.id, userId)).limit(1);
       const validation = validateNativePaymentIntent(intent, {
@@ -350,8 +408,18 @@ export async function nativePaymentStatus(userId: number, bookingId: number) {
         });
         return booking;
       }
-      if (nativePaymentIntentDisposition(intent) === "paid") {
+      const disposition = nativePaymentIntentDisposition(intent);
+      if (disposition === "paid") {
         succeededIntentId = intent.id;
+      } else if (disposition === "closed") {
+        return refundReferralCreditsForFailedPayment(booking.id, "payment_cancelled");
+      } else if (disposition === "unavailable") {
+        // Settlement/capture or an interrupted Stripe read can outlast our
+        // checkout timer. Keep the hold until Stripe gives a terminal result.
+        return booking;
+      } else if (booking.paymentExpiresAt && Date.parse(booking.paymentExpiresAt) <= Date.now()) {
+        const cancelled = await cancelExpiredNativeIntent(intent.id);
+        if (cancelled.status !== "canceled") return booking;
       }
     } catch (error) {
       const stripeError = error as { name?: unknown; type?: unknown; code?: unknown };
@@ -382,6 +450,9 @@ export async function attachNativePaymentIntent(bookingId: number, idempotencyKe
     const [existing] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1).for("update");
     if (!existing) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
     assertBookingPaymentOpen(existing);
+    if (existing.stripeSessionId && existing.stripeSessionId !== paymentIntentId) {
+      throw new NativeContractError(409, "PAYMENT_STILL_VERIFYING", "An existing payment is still being verified.");
+    }
     if (existing.isPaid) throw new NativeContractError(409, "BOOKING_ALREADY_PAID", "Booking is already paid.");
     const [booking] = await tx.update(bookings).set({
       stripeSessionId: paymentIntentId,
@@ -401,6 +472,9 @@ export async function markNativeBookingPaid(bookingId: number, intentId: string,
     assertBookingPaymentOpen(booking);
     if (booking.slotReservationReleasedAt) {
       throw new NativeContractError(409, "SLOT_RESERVATION_RELEASED", "Payment cannot be confirmed after slot capacity was released.");
+    }
+    if (booking.quoteId && booking.stripeSessionId && booking.stripeSessionId !== intentId) {
+      throw new NativeContractError(409, "PAYMENT_INTENT_MISMATCH", "This payment does not match the booking.");
     }
     const newlyPaid = !booking.isPaid;
     const [updated] = await tx.update(bookings).set({

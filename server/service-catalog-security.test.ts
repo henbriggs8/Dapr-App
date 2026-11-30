@@ -36,9 +36,9 @@ for (const service of [...rows, interior]) {
       if (table === users) return [{ credit: 0 }];
       assert.ok([bookingQuotes, bookings, referrals].includes(table as any)); return [];
     } }) }) })) as any);
-    t.mock.method(db, "insert", ((table: unknown) => ({ values: (value: unknown) => ({ returning: async () => {
+    t.mock.method(db, "insert", ((table: unknown) => ({ values: (value: unknown) => ({ onConflictDoNothing: () => ({ returning: async () => {
       assert.equal(table, bookingQuotes); inserted = true; return [value];
-    } }) })) as any);
+    } }) }) })) as any);
     if (isBookableService(service)) {
       const quote = await createNativeQuote(5, "catalog-unit-key-1234", { ...input, serviceId: service.id });
       assert.equal(quote.serviceId, service.id); assert.equal(quote.subtotalCents, service.price * 100); assert.equal(inserted, true);

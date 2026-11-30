@@ -488,7 +488,7 @@ app.use((req, res, next) => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
+      if (capturedJsonResponse && !path.startsWith("/api/payment-methods") && !path.startsWith("/api/rebooking/") && !path.endsWith("/payment-sheet")) {
         logLine += ` :: ${serializeSafeLogJson(capturedJsonResponse)}`;
       }
 
@@ -513,8 +513,8 @@ app.use((req, res, next) => {
       readFile(new URL(`../staging/migrations/${name}`, import.meta.url), "utf8")))).join("\n")).digest("hex");
   registerHealthRoutes(app, async () => {
     if (process.env.APP_ENV === "staging") {
-      const result = await pool.query<{ schema_sha256: string; catalog_ready: boolean }>("SELECT schema_sha256, (SELECT count(DISTINCT category)=3 FROM services WHERE category IN ('basic','standard','premium')) AS catalog_ready FROM staging_schema_manifest WHERE id=1");
-      return result.rows[0]?.schema_sha256 === expectedSchema && result.rows[0]?.catalog_ready === true;
+      const result = await pool.query<{ schema_sha256: string; catalog_ready: boolean; rebooking_ready: boolean }>("SELECT schema_sha256, EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='booking_quotes' AND column_name='rebooking' AND data_type='jsonb') AS rebooking_ready, (SELECT count(DISTINCT category)=3 FROM services WHERE category IN ('basic','standard','premium')) AS catalog_ready FROM staging_schema_manifest WHERE id=1");
+      return result.rows[0]?.schema_sha256 === expectedSchema && result.rows[0]?.catalog_ready === true && result.rows[0]?.rebooking_ready === true;
     }
     const query = { text: `SELECT to_regclass('public.users') IS NOT NULL
       AND to_regclass('public.bookings') IS NOT NULL

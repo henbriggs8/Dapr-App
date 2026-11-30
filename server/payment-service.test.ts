@@ -33,9 +33,12 @@ test("classifies succeeded native intents as paid instead of creating another in
   assert.equal(nativePaymentIntentDisposition({ status: "succeeded", client_secret: "pi_secret" }), "paid");
 });
 
-test("reuses an unresolved native intent with a client secret", () => {
+test("reuses only an intent that can still accept customer action", () => {
   assert.equal(nativePaymentIntentDisposition({ status: "requires_payment_method", client_secret: "pi_secret" }), "reusable");
-  assert.equal(nativePaymentIntentDisposition({ status: "processing", client_secret: "pi_secret" }), "reusable");
+  assert.equal(nativePaymentIntentDisposition({ status: "requires_action", client_secret: "pi_secret" }), "reusable");
+  assert.equal(nativePaymentIntentDisposition({ status: "requires_confirmation", client_secret: "pi_secret" }), "reusable");
+  assert.equal(nativePaymentIntentDisposition({ status: "processing", client_secret: "pi_secret" }), "unavailable");
+  assert.equal(nativePaymentIntentDisposition({ status: "requires_capture", client_secret: "pi_secret" }), "unavailable");
 });
 
 test("closes canceled native intents and blocks unavailable replacements", () => {
