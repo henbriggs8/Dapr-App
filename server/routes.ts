@@ -1,3 +1,6 @@
+import { deliverCustomerLaunchAlert, launchDeliveryFilter, registerCustomerLaunchAlerts } from "./customer-launch-alerts";
+import { requireServiceAddress } from "./customer-service-area";
+import { db } from "./db";
 import { getRebookingOptions, rebookingContextSchema, rebookingEventSchema } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { bookableServices, catalogService } from "@shared/service-catalog";
@@ -31,7 +34,7 @@ import { DatabasePushDeviceRepository } from "./push-device-repository";
 import { PushService } from "./push-service";
 import { registerPushDeviceRoutes } from "./push-device-routes";
 import { createBookingNotifier, lifecycleEventForStatusChange } from "./booking-notifications";
-import { getBookingNotificationEvents, runPaidBookingNotificationDispatch } from "./paid-booking-notifications";
+import { dispatchNotificationBatch, getBookingNotificationEvents, runPaidBookingNotificationDispatch } from "./paid-booking-notifications";
 import { loadProviderEligibility, setProviderAvailability, touchProviderHeartbeat } from "./provider-eligibility";
 import { approveLegacyProvider, LegacyProviderApprovalError } from "./legacy-provider-approval";
 import { passMarketplaceBooking, providerHasPassed } from "./provider-marketplace";
@@ -251,9 +254,17 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   });
   const notifyBookingCustomer = createBookingNotifier(pushService);
   void runPaidBookingNotificationDispatch().catch(error => console.error("[notification] Initial outbox pass failed:", error));
+  const getLaunchProfile = (id: string) => clerkClient.users.getUser(id);
+  const dispatchLaunchEmails = () => {
+    if (process.env.OUTBOUND_DELIVERY_MODE === "disabled" || !process.env.RESEND_API_KEY) return;
+    void dispatchNotificationBatch(launchDeliveryFilter(), event => deliverCustomerLaunchAlert(event, getLaunchProfile))
+      .catch(() => console.error("[notification] Customer launch email dispatch failed"));
+  };
+  dispatchLaunchEmails();
   let reconcilingHolds = false;
   let lastHoldId = 0;
   const dispatchTimer = setInterval(() => {
+    dispatchLaunchEmails();
     if (!reconcilingHolds) {
       reconcilingHolds = true;
       void reconcileExpiredRebooks(lastHoldId)
@@ -264,6 +275,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     void runPaidBookingNotificationDispatch().catch(error => console.error("[notification] Outbox retry pass failed:", error));
   }, 60_000).unref();
   const sessionMiddleware = setupAuth(app, storage, verifyToken);
+  registerCustomerLaunchAlerts(app, db, getLaunchProfile);
   registerClerkAccountRoutes(app, {
     verifyToken,
     getClerkUser: id => clerkClient.users.getUser(id),
@@ -727,6 +739,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       if (["payment_failed", "payment_cancelled", "payment_expired", "failed", "cancelled", "expired"].includes((booking.paymentStatus ?? "").toLowerCase())) {
         throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "This payment attempt is closed; create a new quote and booking.");
       }
+      requireServiceAddress(booking.serviceLocation);
       const amountCents = booking.amount ?? Math.round((booking.totalPrice ?? 0) * 100);
       if (amountCents === 0) {
         const paid = await confirmZeroAmountBooking(booking.id);

@@ -1,3 +1,4 @@
+import { requireServiceAddress } from "./customer-service-area";
 import { and, asc, eq, gt, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ADD_ONS, ADD_ONS_BY_ID } from "@shared/add-ons";
@@ -52,8 +53,8 @@ export async function requireRebookSelection(reader: Reader, userId: number, inp
   }
   const [address] = await reader.select().from(savedAddresses)
     .where(and(eq(savedAddresses.id, input.addressId), eq(savedAddresses.userId, userId))).limit(1);
-  const zip = address && serviceZip(address.address);
-  if (!address || !zip) throw new NativeContractError(409, "ADDRESS_UNVERIFIED", "Choose a saved Arizona service address with a ZIP code.");
+  if (!address) throw new NativeContractError(409, "ADDRESS_UNVERIFIED", "Choose a saved Gilbert service address.");
+  const zip = requireServiceAddress(address.address);
   return { address, zip, service, duration: service.duration + [...new Set(input.addOnIds)].reduce((sum, id) => sum + ADD_ONS_BY_ID[id].durationMinutes, 0) };
 }
 

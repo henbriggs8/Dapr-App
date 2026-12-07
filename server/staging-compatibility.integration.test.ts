@@ -22,7 +22,7 @@ try {
   const [slot] = await db.insert(timeSlots).values({ date: "2099-01-01", startTime: "10:00", endTime: "12:00", isPublished: true, isAvailable: true, maxBookings: 20 }).returning();
   const catalog = await db.select().from(services); const essential = catalog.find(s => s.category === "basic")!;
   const fresh = async (credit = false) => {
-    const q = await createNativeQuote(customer.id, randomUUID(), { serviceId: essential.id, vehicleId: vehicle.id, fulfillmentMode: "scheduled", timeSlotId: slot.id, date: slot.date, time: slot.startTime, serviceLocation: "Synthetic test", serviceLocationType: "other", applyReferralCredits: credit });
+    const q = await createNativeQuote(customer.id, randomUUID(), { serviceId: essential.id, vehicleId: vehicle.id, fulfillmentMode: "scheduled", timeSlotId: slot.id, date: slot.date, time: slot.startTime, serviceLocation: "123 Fixture Way, Gilbert, AZ 85296", serviceLocationType: "other", applyReferralCredits: credit });
     return createBookingFromQuote(customer.id, q.id, randomUUID());
   };
   const b = await fresh(true);

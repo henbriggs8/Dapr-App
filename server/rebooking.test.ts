@@ -62,6 +62,21 @@ function fixture(t: TestContext) {
   return state;
 }
 
+test("outside addresses stop standard and repeat purchases before reserving capacity", async t => {
+  const state = fixture(t);
+  const outside = "123 S Gilbert Rd, Mesa, AZ 85296";
+  await assert.rejects(createNativeQuote(customer, randomUUID(), {...input, serviceLocation: outside}), rejected("OUTSIDE_SERVICE_AREA"));
+  assert.equal(state.quote, undefined);
+  state.address.address = outside;
+  await assert.rejects(createNativeQuote(customer, randomUUID(), input, context), rejected("OUTSIDE_SERVICE_AREA"));
+  state.address.address = address.address;
+  const quote = await createNativeQuote(customer, randomUUID(), input);
+  state.quote.serviceLocation = outside;
+  await assert.rejects(createBookingFromQuote(customer, quote.id, randomUUID()), rejected("OUTSIDE_SERVICE_AREA"));
+  assert.equal(state.reservations, 0);
+  assert.equal(state.booking, undefined);
+});
+
 test("completed eligibility rejects refunded, failed, incomplete and cancelled history", () => {
   assert.ok(eligibleRebookSource(source));
   assert.equal(eligibleRebookSource({...source,isPaid:false}),false);

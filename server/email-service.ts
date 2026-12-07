@@ -103,6 +103,20 @@ function getResendClient(): Resend | null {
   return resend;
 }
 
+export async function sendCustomerLaunchEmail(to: string, city: string, zip: string, idempotencyKey: string) {
+  const client = getResendClient();
+  if (!client) throw new Error("Launch email delivery is unavailable");
+  const { data, error } = await client.emails.send({
+    from: FROM_EMAIL, to, subject: `Dapr is now in ${city}`,
+    text: `You asked us to let you know when Dapr reached ${zip}. We’re now washing cars in ${city}. Open the Dapr app to book a wash at your door.
+
+Dapr
+https://apps.apple.com/app/id6784130029`,
+  }, { idempotencyKey });
+  if (error || !data?.id) throw new Error("Launch email was not accepted for delivery");
+  return { messageId: data.id };
+}
+
 export interface SupportEmailPayload {
   name: string;
   email: string;

@@ -1,3 +1,4 @@
+import { requireServiceAddress } from "./customer-service-area";
 import { requireBookableService } from "./service-catalog";
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -47,7 +48,7 @@ export async function getEligibleOnlineProviderCount(database?: any): Promise<nu
 export async function getAsapAvailability(userId: number, raw: unknown) {
   const { db } = await import("./db");
   const input = asapAvailabilityRequestSchema.parse(raw);
-  const [address] = await db.select({ id: savedAddresses.id }).from(savedAddresses).where(and(
+  const [address] = await db.select({ id: savedAddresses.id, address: savedAddresses.address }).from(savedAddresses).where(and(
     eq(savedAddresses.id, input.addressId),
     eq(savedAddresses.userId, userId),
   )).limit(1);
@@ -63,8 +64,6 @@ export async function getAsapAvailability(userId: number, raw: unknown) {
   const invalidAddOnIds = Array.from(new Set(input.addOnIds)).filter(id => !ADD_ONS_BY_ID[id]);
   if (invalidAddOnIds.length) throw new NativeContractError(400, "INVALID_ADD_ON", `Unknown add-on IDs: ${invalidAddOnIds.join(", ")}`);
 
-  // Saved native addresses do not yet have reliable coordinates. For MVP all
-  // authenticated service addresses are treated as part of the Gilbert/Phoenix
-  // operating area; exact distance filtering will replace this fallback later.
+  requireServiceAddress(address.address);
   return liveProviderAvailability(await getEligibleOnlineProviderCount(db));
 }

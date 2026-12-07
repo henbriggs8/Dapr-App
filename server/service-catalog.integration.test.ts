@@ -23,7 +23,7 @@ try {
   const [customer] = await db.insert(users).values({ username: "catalog_customer", password: "synthetic", isProvider: false, isAdmin: false }).returning();
   const [provider] = await db.insert(users).values({ username: "catalog_provider", password: "synthetic", isProvider: true, isAdmin: false }).returning();
   const [vehicle] = await db.insert(vehicles).values({ userId: customer.id, year: 2025, make: "Synthetic", model: "Test" }).returning();
-  const [address] = await db.insert(savedAddresses).values({ userId: customer.id, label: "Test", address: "Synthetic address" }).returning();
+  const [address] = await db.insert(savedAddresses).values({ userId: customer.id, label: "Test", address: "123 Fixture Way, Gilbert, AZ 85296" }).returning();
   const [slot] = await db.insert(timeSlots).values({ date: "2099-01-01", startTime: "10:00", endTime: "11:30", isPublished: true, isAvailable: true, maxBookings: 10, currentBookings: 0 }).returning();
   const [historical] = await db.insert(bookings).values({ userId: customer.id, providerId: provider.id, serviceId: interior.id,
     priceTier: "interior", timestamp: new Date().toISOString(), serviceLocation: "Synthetic", serviceLocationType: "home",

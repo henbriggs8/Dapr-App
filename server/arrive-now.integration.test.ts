@@ -39,7 +39,7 @@ async function main() {
       const [user] = await db.insert(users).values({ username: `${runId}_${label}`, password: "not-for-login", isProvider: false, isAdmin: false }).returning();
       createdUserIds.push(user.id);
       const [vehicle] = await db.insert(vehicles).values({ userId: user.id, year: 2025, make: "Test", model: label }).returning();
-      const [address] = await db.insert(savedAddresses).values({ userId: user.id, label: "test", address: `${runId} address` }).returning();
+      const [address] = await db.insert(savedAddresses).values({ userId: user.id, label: "test", address: "123 Fixture Way, Gilbert, AZ 85296" }).returning();
       return { user, vehicle, address };
     }
 

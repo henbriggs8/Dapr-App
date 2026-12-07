@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, or, sql, type SQL } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { bookings, notificationEvents, services, users, vehicles } from "@shared/schema";
 import { db } from "./db";
@@ -74,15 +74,14 @@ function safeErrorSummary(error: unknown): string {
 
 /** Claims one pending/failed or stale-processing delivery without allowing a
  * second process to send it concurrently. */
-async function claimNextDelivery() {
+async function claimNextDelivery(filter: SQL) {
   const now = new Date();
   const staleBefore = new Date(now.getTime() - STALE_PROCESSING_MS);
-  const claimableTypes = claimableNotificationTypes();
   const [candidate] = await db
     .select({ id: notificationEvents.id })
     .from(notificationEvents)
     .where(and(
-      inArray(notificationEvents.notificationType, claimableTypes),
+      filter,
       or(
         and(eq(notificationEvents.status, "pending"), or(lt(notificationEvents.nextAttemptAt, now), sql`${notificationEvents.nextAttemptAt} IS NULL`)),
         and(eq(notificationEvents.status, "failed"), or(lt(notificationEvents.nextAttemptAt, now), sql`${notificationEvents.nextAttemptAt} IS NULL`)),
@@ -103,7 +102,7 @@ async function claimNextDelivery() {
     claimToken,
     errorMessage: null,
   }).where(and(
-    eq(notificationEvents.id, candidate.id),
+    eq(notificationEvents.id, candidate.id), filter,
     or(
         and(eq(notificationEvents.status, "pending"), or(lt(notificationEvents.nextAttemptAt, now), sql`${notificationEvents.nextAttemptAt} IS NULL`)),
         and(eq(notificationEvents.status, "failed"), or(lt(notificationEvents.nextAttemptAt, now), sql`${notificationEvents.nextAttemptAt} IS NULL`)),
@@ -231,8 +230,13 @@ export async function dispatchPaidBookingNotifications(
   limit = 10,
   deliver: (event: typeof notificationEvents.$inferSelect) => Promise<{ messageId: string }> = sendClaimedDelivery,
 ): Promise<void> {
+  return dispatchNotificationBatch(inArray(notificationEvents.notificationType, claimableNotificationTypes()), deliver, limit);
+}
+
+export async function dispatchNotificationBatch(filter: SQL,
+  deliver: (event: typeof notificationEvents.$inferSelect) => Promise<{ messageId: string }>, limit = 10) {
   for (let i = 0; i < limit; i += 1) {
-    const event = await claimNextDelivery();
+    const event = await claimNextDelivery(filter);
     if (!event) return;
     // Recheck the provider rollout gate after the claim: the flag may have
     // been disabled between selection and delivery. Release the row untouched
@@ -257,7 +261,7 @@ export async function dispatchPaidBookingNotifications(
         sentAt: new Date(),
         claimToken: null,
       }).where(and(eq(notificationEvents.id, event.id), eq(notificationEvents.status, "processing"), eq(notificationEvents.claimToken, event.claimToken)));
-      console.log(`[notification] ${event.notificationType} delivered for booking ${event.bookingId}`);
+      console.log(`[notification] ${event.notificationType} delivered (event ${event.id})`);
     } catch (error) {
       const summary = safeErrorSummary(error);
       const delayMs = Math.min(RETRY_CAP_MS, 30_000 * (2 ** Math.min(event.attemptCount, 7)));
@@ -268,7 +272,7 @@ export async function dispatchPaidBookingNotifications(
         nextAttemptAt: new Date(Date.now() + delayMs),
         claimToken: null,
       }).where(and(eq(notificationEvents.id, event.id), eq(notificationEvents.status, "processing"), eq(notificationEvents.claimToken, event.claimToken)));
-      console.error(`[notification] ${event.notificationType} failed for booking ${event.bookingId}:`, summary);
+      console.error(`[notification] ${event.notificationType} failed (event ${event.id}):`, summary);
     }
   }
 }

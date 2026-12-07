@@ -1,3 +1,4 @@
+import { requireServiceAddress } from "./customer-service-area";
 import { requireRebookSelection, rebookWindows, scheduledCapacityLock, scheduledProviderCapacity, serviceZip, type RebookingContext } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { createHash, randomUUID } from "node:crypto";
@@ -146,6 +147,7 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
   const catalog = await db.select().from(services).orderBy(asc(services.id));
   const service = catalog.find(s => s.id === input.serviceId);
   requireBookableService(service, catalog);
+  requireServiceAddress(input.serviceLocation);
   const [existing] = await db.select().from(bookingQuotes).where(and(
     eq(bookingQuotes.userId, userId),
     eq(bookingQuotes.idempotencyKey, idempotencyKey),
@@ -262,6 +264,7 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
     const catalog = await tx.select().from(services).orderBy(asc(services.id));
     const service = catalog.find(s => s.id === quote.serviceId);
     requireBookableService(service, catalog);
+    requireServiceAddress(quote.serviceLocation);
 
     const now = new Date();
     if (quote.rebooking) {

@@ -10,7 +10,7 @@ import { createBookingFromQuote, createNativeQuote } from "./native-payment-cont
 const rows: Service[] = CANONICAL_SERVICE_CATALOG.map((s, index) => ({ ...s, id: index + 1 }));
 const interior: Service = { id: 4, name: "Interior Detail", category: "interior", price: 89, duration: 60, description: "Historical" };
 const input = { serviceId: 1, vehicleId: 1, fulfillmentMode: "scheduled", timeSlotId: 1,
-  date: "2099-01-01", time: "10:00", serviceLocation: "synthetic", serviceLocationType: "home" };
+  date: "2099-01-01", time: "10:00", serviceLocation: "123 Fixture Way, Gilbert, AZ 85296", serviceLocationType: "home" };
 const blocked = (e: unknown) => e instanceof NativeContractError && e.status === 409 && e.code === "SERVICE_NOT_BOOKABLE";
 
 test("catalog has three visible definitions and exactly the two approved bookable tiers", () => {
