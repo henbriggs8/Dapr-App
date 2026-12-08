@@ -3,11 +3,11 @@ import { useLocation } from "wouter";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import { useAuth } from "@/hooks/use-auth";
-import SiteNav from "@/components/site-nav";
+import { marketingHome } from "@/components/pro-website-frame";
 import { Icon } from "@/components/ui/icon";
 import {
-  ArrowRight, ArrowLeft, CheckCircle2, User, Wrench, Clock,
-  FileText, Loader2, ChevronRight, AlertCircle,
+  ArrowRight, ArrowLeft, CheckCircle2,
+  Loader2, ChevronRight, AlertCircle,
 } from "lucide-react";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -53,12 +53,7 @@ const EXPERIENCE_OPTIONS = [
 
 const VEHICLE_TYPES = ["Car", "SUV", "Truck", "Van"];
 
-const STEPS = [
-  { id: 1, label: "Your info",   icon: User },
-  { id: 2, label: "Experience",  icon: Wrench },
-  { id: 3, label: "Availability",icon: Clock },
-  { id: 4, label: "Review",      icon: FileText },
-];
+const STEPS = ["Your info", "Experience", "Availability", "Review"];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -74,26 +69,20 @@ function isValidEmail(e: string) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e); 
 
 // ── Field components ──────────────────────────────────────────────────────────
 
-function Field({ label, error, children, hint }: { label: string; error?: string; children: React.ReactNode; hint?: string }) {
-  return (
-    <div>
-      <label className="block text-sm font-semibold text-gray-800 mb-1.5">{label}</label>
-      {children}
-      {hint && !error && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
-      {error && <p className="text-xs text-red-500 mt-1">{error}</p>}
-    </div>
+function Field({ label, error, children, hint, control }: {
+  label: string; error?: string; children: React.ReactNode; hint?: string; control?: string;
+}) {
+  const help = <>{hint && !error && <p className="pw-hint">{hint}</p>}
+    {error && <p className="pw-error" role="alert">{error}</p>}</>;
+  return control ? (
+    <div className="pw-field"><label htmlFor={control}>{label}</label>{children}{help}</div>
+  ) : (
+    <fieldset className="pw-field"><legend>{label}</legend>{children}{help}</fieldset>
   );
 }
 
 function Input({ error, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { error?: string }) {
-  return (
-    <input
-      className={`w-full px-4 py-3 rounded-xl border text-sm bg-white transition-colors outline-none focus:ring-2 focus:ring-[#8c52ff]/30 ${
-        error ? "border-red-400 focus:border-red-400" : "border-gray-200 focus:border-[#8c52ff]"
-      }`}
-      {...props}
-    />
-  );
+  return <input className="pw-control" aria-invalid={error ? true : undefined} {...props} />;
 }
 
 // ── Step components ───────────────────────────────────────────────────────────
@@ -101,46 +90,46 @@ function Input({ error, ...props }: React.InputHTMLAttributes<HTMLInputElement> 
 function StepYourInfo({ data, onChange, errors }: { data: ApplicationData; onChange: (d: Partial<ApplicationData>) => void; errors: Record<string, string> }) {
   return (
     <div className="space-y-5">
-      <Field label="Full name" error={errors.fullName}>
-        <Input
+      <Field control="fullName" label="Full name" error={errors.fullName}>
+        <Input id="fullName"
           value={data.fullName}
           onChange={e => onChange({ fullName: e.target.value })}
-          placeholder="Jane Smith"
+          placeholder="Full name" autoComplete="name"
           error={errors.fullName}
         />
       </Field>
-      <Field label="Phone number" error={errors.phoneNumber}>
-        <Input
+      <Field control="phoneNumber" label="Phone number" error={errors.phoneNumber}>
+        <Input id="phoneNumber"
           type="tel"
           value={data.phoneNumber}
           onChange={e => onChange({ phoneNumber: e.target.value })}
-          placeholder="(555) 000-0000"
+          placeholder="(555) 000-0000" autoComplete="tel"
           error={errors.phoneNumber}
         />
       </Field>
-      <Field label="Email address" error={errors.email}>
-        <Input
+      <Field control="email" label="Email address" error={errors.email}>
+        <Input id="email"
           type="email"
           value={data.email}
           onChange={e => onChange({ email: e.target.value })}
-          placeholder="jane@example.com"
+          placeholder="you@example.com" autoComplete="email"
           error={errors.email}
         />
       </Field>
       <div className="grid grid-cols-2 gap-4">
-        <Field label="City" error={errors.city}>
-          <Input
+        <Field control="city" label="City" error={errors.city}>
+          <Input id="city"
             value={data.city}
             onChange={e => onChange({ city: e.target.value })}
-            placeholder="Austin"
+            placeholder="Your city" autoComplete="address-level2"
             error={errors.city}
           />
         </Field>
-        <Field label="ZIP code" error={errors.zipCode}>
-          <Input
+        <Field control="zipCode" label="ZIP code" error={errors.zipCode}>
+          <Input id="zipCode"
             value={data.zipCode}
             onChange={e => onChange({ zipCode: e.target.value })}
-            placeholder="78701"
+            placeholder="5 digits" autoComplete="postal-code" inputMode="numeric"
             maxLength={5}
             error={errors.zipCode}
           />
@@ -159,22 +148,19 @@ function StepExperience({ data, onChange, errors }: { data: ApplicationData; onC
             <button
               key={opt.value}
               type="button"
+              aria-pressed={data.experienceLevel === opt.value}
               onClick={() => onChange({ experienceLevel: opt.value })}
-              className={`px-4 py-3 rounded-xl border text-sm font-medium text-left transition-all ${
-                data.experienceLevel === opt.value
-                  ? "border-[#8c52ff] bg-[#f3eeff] text-[#8c52ff]"
-                  : "border-gray-200 text-gray-700 hover:border-gray-300"
-              }`}
+              className="pw-choice"
             >
               {opt.label}
             </button>
           ))}
         </div>
-        {errors.experienceLevel && <p className="text-xs text-red-500 mt-1">{errors.experienceLevel}</p>}
+
       </Field>
 
-      <Field label="Years detailing" error={errors.yearsDetailing} hint="Enter 0 if you're just getting started">
-        <Input
+      <Field control="yearsDetailing" label="Years detailing" error={errors.yearsDetailing} hint="Enter 0 if you're just getting started">
+        <Input id="yearsDetailing"
           type="number"
           min={0}
           max={40}
@@ -191,22 +177,19 @@ function StepExperience({ data, onChange, errors }: { data: ApplicationData; onC
             <button
               key={vt}
               type="button"
+              aria-pressed={data.vehicleType === vt}
               onClick={() => onChange({ vehicleType: vt })}
-              className={`px-4 py-2.5 rounded-full border text-sm font-medium transition-all ${
-                data.vehicleType === vt
-                  ? "border-[#8c52ff] bg-[#f3eeff] text-[#8c52ff]"
-                  : "border-gray-200 text-gray-700 hover:border-gray-300"
-              }`}
+              className="pw-choice"
             >
               {vt}
             </button>
           ))}
         </div>
-        {errors.vehicleType && <p className="text-xs text-red-500 mt-1">{errors.vehicleType}</p>}
+
       </Field>
 
-      <Field label="Vehicle description" error={errors.vehicleDescription} hint='e.g. "2022 Ford Explorer"'>
-        <Input
+      <Field control="vehicleDescription" label="Vehicle description" error={errors.vehicleDescription} hint='e.g. "2022 Ford Explorer"'>
+        <Input id="vehicleDescription"
           value={data.vehicleDescription}
           onChange={e => onChange({ vehicleDescription: e.target.value })}
           placeholder="2022 Ford Explorer"
@@ -231,19 +214,16 @@ function StepAvailability({ data, onChange, errors }: { data: ApplicationData; o
             <button
               key={opt.key}
               type="button"
+              aria-pressed={Boolean(data[opt.key as keyof ApplicationData])}
               onClick={() => onChange({ [opt.key]: !data[opt.key as keyof ApplicationData] } as any)}
-              className={`px-4 py-4 rounded-xl border text-sm font-medium text-left transition-all ${
-                data[opt.key as keyof ApplicationData]
-                  ? "border-[#8c52ff] bg-[#f3eeff] text-[#8c52ff]"
-                  : "border-gray-200 text-gray-700 hover:border-gray-300"
-              }`}
+              className="pw-choice"
             >
               <span className="block font-semibold">{opt.label}</span>
               <span className="text-xs text-gray-400">{opt.sub}</span>
             </button>
           ))}
         </div>
-        {errors.availability && <p className="text-xs text-red-500 mt-1">{errors.availability}</p>}
+
       </Field>
 
       <Field label={`Travel radius: ${data.maxTravelRadius} miles`}>
@@ -252,12 +232,9 @@ function StepAvailability({ data, onChange, errors }: { data: ApplicationData; o
             <button
               key={r}
               type="button"
+              aria-pressed={data.maxTravelRadius === r}
               onClick={() => onChange({ maxTravelRadius: r })}
-              className={`w-14 py-2 rounded-xl border text-sm font-semibold transition-all ${
-                data.maxTravelRadius === r
-                  ? "border-[#8c52ff] bg-[#f3eeff] text-[#8c52ff]"
-                  : "border-gray-200 text-gray-700 hover:border-gray-300"
-              }`}
+              className="pw-choice"
             >
               {r}
             </button>
@@ -265,15 +242,15 @@ function StepAvailability({ data, onChange, errors }: { data: ApplicationData; o
         </div>
       </Field>
 
-      <Field label="Additional notes" hint="You do not need to self-certify a detailed equipment list. Dapr will review your vehicle information during approval.">
-        <textarea
+      <Field control="notes" label="Additional notes" hint="You do not need to self-certify a detailed equipment list. Dapr will review your vehicle information during approval.">
+        <textarea id="notes"
           value={data.notes}
           onChange={e => {
             if (e.target.value.length <= 1000) onChange({ notes: e.target.value });
           }}
           placeholder="Anything else you'd like us to know…"
           rows={4}
-          className="w-full px-4 py-3 rounded-xl border border-gray-200 text-sm bg-white transition-colors outline-none focus:ring-2 focus:ring-[#8c52ff]/30 focus:border-[#8c52ff] resize-none"
+          className="pw-control"
         />
         <p className="text-xs text-gray-400 mt-1 text-right">{data.notes.length}/1,000</p>
       </Field>
@@ -285,10 +262,10 @@ function ReviewRow({ label, value, onEdit }: { label: string; value: React.React
   return (
     <div className="flex items-start justify-between py-3 border-b border-gray-100 last:border-0">
       <div>
-        <p className="text-xs text-gray-400 font-medium uppercase tracking-wide mb-0.5">{label}</p>
+        <p className="pw-hint">{label}</p>
         <p className="text-sm text-gray-900">{value}</p>
       </div>
-      <button onClick={onEdit} className="text-xs text-[#8c52ff] font-semibold hover:underline shrink-0 ml-4 mt-0.5">Edit</button>
+      <button onClick={onEdit} className="pw-text-link">Edit</button>
     </div>
   );
 }
@@ -305,7 +282,7 @@ function StepReview({ data, onEdit, onChange, errors }: {
   return (
     <div className="space-y-6">
       {/* Summary sections */}
-      <div className="bg-gray-50 rounded-2xl px-4">
+      <div className="pw-review">
         <ReviewRow label="Your information" onEdit={() => onEdit(1)} value={
           <span>{data.fullName} · {data.email} · {data.city}, {data.zipCode}</span>
         } />
@@ -319,14 +296,14 @@ function StepReview({ data, onEdit, onChange, errors }: {
 
       {/* Legal agreements */}
       <div className="space-y-4 pt-2">
-        <p className="text-xs font-bold text-gray-400 uppercase tracking-widest">Agreements</p>
+        <p className="pw-section-label">Agreements</p>
 
         {[
           {
             key: "privacyAccepted",
             text: (
               <>I have read and agree to the{" "}
-                <a href="/privacy" target="_blank" className="text-[#8c52ff] underline">Privacy Policy</a>.
+                <a href="/privacy?from=pro" target="_blank" rel="noopener" className="underline">Privacy Policy</a>.
               </>
             ),
           },
@@ -334,7 +311,7 @@ function StepReview({ data, onEdit, onChange, errors }: {
             key: "termsAccepted",
             text: (
               <>I have read and agree to the{" "}
-                <a href="/terms" target="_blank" className="text-[#8c52ff] underline">Dapr Provider Applicant Terms</a>.
+                <a href="/terms?from=pro" target="_blank" rel="noopener" className="underline">Dapr Provider Applicant Terms</a>.
               </>
             ),
           },
@@ -344,20 +321,8 @@ function StepReview({ data, onEdit, onChange, errors }: {
           },
         ].map(({ key, text }) => (
           <label key={key} className="flex items-start gap-3 cursor-pointer group">
-            <div
-              onClick={() => onChange({ [key]: !data[key as keyof ApplicationData] } as any)}
-              className={`mt-0.5 w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0 transition-all cursor-pointer ${
-                data[key as keyof ApplicationData]
-                  ? "border-[#8c52ff] bg-[#8c52ff]"
-                  : "border-gray-300 group-hover:border-[#8c52ff]"
-              }`}
-            >
-              {data[key as keyof ApplicationData] && (
-                <svg className="w-3 h-3 text-white" viewBox="0 0 12 12" fill="none">
-                  <path d="M2 6l3 3 5-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              )}
-            </div>
+            <input type="checkbox" className="pw-agreement" checked={Boolean(data[key as keyof ApplicationData])}
+              onChange={event => onChange({ [key]: event.target.checked })} />
             <span className="text-sm text-gray-700 leading-relaxed">{text}</span>
           </label>
         ))}
@@ -375,61 +340,23 @@ function StepReview({ data, onEdit, onChange, errors }: {
 // ── Progress bar ─────────────────────────────────────────────────────────────
 
 function StepIndicator({ current }: { current: number }) {
-  return (
-    <div className="flex items-center gap-2">
-      {STEPS.map((s, i) => (
-        <div key={s.id} className="flex items-center gap-2">
-          <div className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-semibold transition-all ${
-            current === s.id ? "bg-[#8c52ff] text-white" :
-            current > s.id ? "bg-[#e8dcff] text-[#8c52ff]" :
-            "bg-gray-100 text-gray-400"
-          }`}>
-            {current > s.id ? (
-              <Icon icon={CheckCircle2} size="xs" />
-            ) : (
-              <Icon icon={s.icon} size="xs" />
-            )}
-            <span className="hidden sm:inline">{s.label}</span>
-          </div>
-          {i < STEPS.length - 1 && (
-            <div className={`h-px w-4 lg:w-8 transition-all ${current > s.id ? "bg-[#8c52ff]" : "bg-gray-200"}`} />
-          )}
-        </div>
-      ))}
-    </div>
-  );
+  return <ol className="pw-progress" aria-label="Application progress">
+    {STEPS.map((label, index) => <li key={label} aria-current={current === index + 1 ? "step" : undefined}>
+      <span>{index + 1}.</span> {label}
+    </li>)}
+  </ol>;
 }
 
-// ── Confirmation ──────────────────────────────────────────────────────────────
-
 function Confirmation({ appId }: { appId: number }) {
-  const [, setLocation] = useLocation();
-  return (
-    <div className="text-center py-6">
-      <div className="w-20 h-20 rounded-full bg-[#f3eeff] flex items-center justify-center mx-auto mb-6">
-        <Icon icon={CheckCircle2} size="lg" className="text-[#8c52ff]" />
-      </div>
-      <h2 className="text-2xl font-extrabold text-gray-900 mb-3">Application received</h2>
-      <p className="text-gray-500 text-base leading-relaxed max-w-md mx-auto mb-2">
-        We've received your application to become a Dapr Pro. Our team will review your information and contact you about verification and next steps.
-      </p>
-      <p className="text-sm text-gray-400 mb-8">Application reference #{appId}</p>
-      <div className="space-y-3 max-w-xs mx-auto">
-        <button
-          onClick={() => setLocation("/providers/apply/status")}
-          className="w-full py-3.5 rounded-2xl bg-[#8c52ff] text-white font-bold text-sm hover:bg-[#7a3fff] transition-colors inline-flex items-center justify-center gap-2"
-        >
-          View application status <Icon icon={ChevronRight} size="sm" />
-        </button>
-        <button
-          onClick={() => setLocation("/")}
-          className="w-full py-3.5 rounded-2xl border border-gray-200 text-sm font-semibold text-gray-700 hover:bg-gray-50 transition-colors"
-        >
-          Back to Dapr
-        </button>
-      </div>
+  return <section className="pw-message">
+    <h1>Application received</h1>
+    <p>Our team will review your information and contact you about verification and next steps.</p>
+    <p className="pw-hint">Application reference #{appId}</p>
+    <div className="pw-actions">
+      <a href="/providers/apply/status" className="pw-primary">View application status <Icon icon={ChevronRight} size="sm" /></a>
+      <a href={marketingHome} className="pw-text-link">Back to Dapr</a>
     </div>
-  );
+  </section>;
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -664,116 +591,81 @@ export default function ProviderApply() {
   // ── Render ──────────────────────────────────────────────────────────────────
 
   if (authLoading || (user && appLoading)) {
-    return (
-      <div className="min-h-screen bg-white flex items-center justify-center">
-        <Icon icon={Loader2} size="lg" className="text-[#8c52ff] animate-spin" />
-      </div>
-    );
+    return <p className="pw-state" role="status">Loading your application…</p>;
   }
 
+  if (submitted && applicationId) return <Confirmation appId={applicationId} />;
+
   return (
-    <div className="min-h-screen bg-gray-50 font-sans">
-      <SiteNav />
+    <div className="pw-flow">
+      <div className="pw-flow-intro">
+        <h1>Apply to become a Dapr Pro.</h1>
+        <p>Tell us about your experience, your vehicle, and where you can work.</p>
+        <StepIndicator current={step} />
+      </div>
+      <section className="pw-form" aria-labelledby="pro-step-title">
+        <h2 id="pro-step-title" aria-live="polite">
+          {step === 1 && "Your information"}
+          {step === 2 && "Experience and vehicle"}
+          {step === 3 && "Availability"}
+          {step === 4 && "Review and submit"}
+        </h2>
+        {/* Step content */}
+        {step === 1 && <StepYourInfo data={data} onChange={handleChange} errors={errors} />}
+        {step === 2 && <StepExperience data={data} onChange={handleChange} errors={errors} />}
+        {step === 3 && <StepAvailability data={data} onChange={handleChange} errors={errors} />}
+        {step === 4 && <StepReview data={data} onEdit={goToStep} onChange={handleChange} errors={errors} />}
 
-      <div className="pt-24 pb-16">
-        <div className="max-w-xl mx-auto px-4 sm:px-6">
+        {/* Auth nudge (unauthenticated users) */}
+        {!user && step === 1 && (
+          <div className="pw-note">
+            You'll be asked to sign in before your application is saved.
+          </div>
+        )}
 
-          {/* Hero header */}
-          {!submitted && (
-            <div className="mb-8">
-              <p className="text-xs font-bold text-[#8c52ff] uppercase tracking-widest mb-2">Become a Dapr Pro</p>
-              <h1 className="text-3xl font-extrabold tracking-tight text-black">Apply to join the network</h1>
-              <p className="text-gray-500 text-sm mt-2">Takes about 3 minutes. You can save your progress and return anytime.</p>
-            </div>
+        {/* Submit error */}
+        {submitError && (
+          <div role="alert" className="pw-error">
+            <Icon icon={AlertCircle} size="sm" />
+            {submitError}
+          </div>
+        )}
+
+        {/* Navigation */}
+        <div className="pw-form-actions">
+          {step > 1 && (
+            <button
+              onClick={goBack}
+              disabled={isSaving}
+              className="pw-text-link"
+            >
+              <Icon icon={ArrowLeft} size="sm" /> Back
+            </button>
           )}
 
-          {/* Card */}
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden">
-            {!submitted && (
-              <div className="px-6 pt-6 pb-4 border-b border-gray-100">
-                <StepIndicator current={step} />
-              </div>
-            )}
-
-            <div className="px-6 py-6 sm:px-8 sm:py-8">
-              {submitted && applicationId ? (
-                <Confirmation appId={applicationId} />
-              ) : (
-                <>
-                  {/* Step title */}
-                  <h2 className="text-lg font-bold text-gray-900 mb-5">
-                    {step === 1 && "Your information"}
-                    {step === 2 && "Experience & vehicle"}
-                    {step === 3 && "Availability"}
-                    {step === 4 && "Review & submit"}
-                  </h2>
-
-                  {/* Step content */}
-                  {step === 1 && <StepYourInfo data={data} onChange={handleChange} errors={errors} />}
-                  {step === 2 && <StepExperience data={data} onChange={handleChange} errors={errors} />}
-                  {step === 3 && <StepAvailability data={data} onChange={handleChange} errors={errors} />}
-                  {step === 4 && <StepReview data={data} onEdit={goToStep} onChange={handleChange} errors={errors} />}
-
-                  {/* Auth nudge (unauthenticated users) */}
-                  {!user && step === 1 && (
-                    <div className="mt-5 bg-[#f3eeff] rounded-xl px-4 py-3 text-sm text-[#5a2dd6]">
-                      You'll be asked to sign in before your application is saved.
-                    </div>
-                  )}
-
-                  {/* Submit error */}
-                  {submitError && (
-                    <div className="mt-4 bg-red-50 rounded-xl px-4 py-3 text-sm text-red-600 flex items-center gap-2">
-                      <Icon icon={AlertCircle} size="sm" />
-                      {submitError}
-                    </div>
-                  )}
-
-                  {/* Navigation */}
-                  <div className={`flex mt-8 gap-3 ${step > 1 ? "justify-between" : "justify-end"}`}>
-                    {step > 1 && (
-                      <button
-                        onClick={goBack}
-                        disabled={isSaving}
-                        className="flex items-center gap-1.5 text-sm font-semibold text-gray-500 hover:text-gray-900 transition-colors px-4 py-3"
-                      >
-                        <Icon icon={ArrowLeft} size="sm" /> Back
-                      </button>
-                    )}
-
-                    {step < 4 ? (
-                      <button
-                        onClick={goNext}
-                        disabled={isSaving}
-                        className="flex items-center gap-2 bg-black text-white px-7 py-3.5 rounded-full font-bold text-sm hover:bg-gray-900 active:scale-[0.98] transition-all disabled:opacity-60"
-                      >
-                        {isSaving ? <Icon icon={Loader2} size="sm" className="animate-spin" /> : null}
-                        Continue
-                        {!isSaving && <Icon icon={ArrowRight} size="sm" />}
-                      </button>
-                    ) : (
-                      <button
-                        onClick={handleSubmit}
-                        disabled={submitMutation.isPending || isSaving}
-                        className="flex items-center gap-2 bg-[#8c52ff] text-white px-7 py-3.5 rounded-full font-bold text-sm hover:bg-[#7a3fff] active:scale-[0.98] transition-all disabled:opacity-60"
-                      >
-                        {submitMutation.isPending ? <Icon icon={Loader2} size="sm" className="animate-spin" /> : null}
-                        Submit application
-                        {!submitMutation.isPending && <Icon icon={CheckCircle2} size="sm" />}
-                      </button>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Step counter */}
-          {!submitted && (
-            <p className="text-center text-xs text-gray-400 mt-4">Step {step} of {STEPS.length}</p>
+          {step < 4 ? (
+            <button
+              onClick={goNext}
+              disabled={isSaving}
+              className="pw-primary"
+            >
+              {isSaving ? <Icon icon={Loader2} size="sm" className="animate-spin" /> : null}
+              Continue
+              {!isSaving && <Icon icon={ArrowRight} size="sm" />}
+            </button>
+          ) : (
+            <button
+              onClick={handleSubmit}
+              disabled={submitMutation.isPending || isSaving}
+              className="pw-primary"
+            >
+              {submitMutation.isPending ? <Icon icon={Loader2} size="sm" className="animate-spin" /> : null}
+              Submit application
+              {!submitMutation.isPending && <Icon icon={CheckCircle2} size="sm" />}
+            </button>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }

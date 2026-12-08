@@ -1,4 +1,4 @@
-import { Switch, Route, Redirect, useLocation } from "wouter";
+import { Switch, Route, Redirect, useLocation, useSearch } from "wouter";
 import { queryClient, resolveUrl } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -14,6 +14,7 @@ import { Loader } from "@/components/ui/loader";
 import { HomeWithOnboarding } from "@/components/home-with-onboarding";
 import TabNavigation from "@/components/tab-navigation";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { ProWebsiteFrame, proWebsiteScreen } from "@/components/pro-website-frame";
 import { AuthGate } from "./components/auth-gate";
 
 // ── Lazy-loaded pages ─────────────────────────────────────────────────────────
@@ -153,10 +154,10 @@ function ProviderRoute({
 function Router() {
   const { user } = useAuth();
   const [location] = useLocation();
-
-  return (
-    <>
-      <Suspense fallback={<PageLoader />}>
+  const search = useSearch();
+  const proScreen = proWebsiteScreen(location, search);
+  const page = (
+      <Suspense fallback={proScreen ? <p className="pw-state" role="status">Loading…</p> : <PageLoader />}>
         <Switch>
           {/* Public routes first */}
           <Route path="/sso-callback" component={() => (
@@ -222,7 +223,12 @@ function Router() {
           <Route component={NotFound} />
         </Switch>
       </Suspense>
+  );
 
+  if (proScreen) return <ProWebsiteFrame screen={proScreen}>{page}</ProWebsiteFrame>;
+  return (
+    <>
+      {page}
       {/* Show tab navigation for regular users on mobile only, not during onboarding */}
       <MobileTabNavigation location={location} />
     </>
