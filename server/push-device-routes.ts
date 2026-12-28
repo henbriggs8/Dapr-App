@@ -3,6 +3,13 @@ import { z } from "zod";
 import { resolveUserFromBearer } from "./clerk-middleware";
 import type { PushAppType, PushDeviceRepository } from "./push-device-repository";
 import { PushService } from "./push-service";
+import { providerAPNSMode, sandboxPrefix, sandboxToken, stagingProviderTopic } from "./staging-provider-apns";
+
+const sandboxDevice = z.object({
+  apnsToken: z.string().regex(sandboxToken),
+  topic: z.literal(stagingProviderTopic),
+  environment: z.literal("development"),
+}).strict();
 
 const fcmToken = z.string().trim().min(20).max(4096).regex(/^[A-Za-z0-9_:.~-]+$/, "Invalid FCM token.");
 const registerSchema = z.object({
@@ -68,7 +75,41 @@ export function registerPushDeviceRoutes(
   options: { providerEligible?: (userId: number) => Promise<boolean> } = {},
 ) {
   const stagingPushDisabled = (res: Response) =>
-    res.status(503).json({ code: "PUSH_DISABLED", error: "Push registration and delivery are disabled in staging." });
+    res.status(503).json({ code: "PUSH_DISABLED", error: "This notification channel is disabled in staging." });
+  // APNs device tokens are never accepted through the Firebase endpoints.
+  if (process.env.APP_ENV === "staging") {
+    app.post("/api/provider/staging-push", resolveUserFromBearer, async (req, res, next) => {
+      const user = authenticatedUser(req, res);
+      if (!user) return;
+      const mode = providerAPNSMode();
+      if (mode === "off") return stagingPushDisabled(res);
+      const parsed = sandboxDevice.safeParse(req.body);
+      if (!parsed.success) return invalidRequest(res);
+      try {
+        if (!user.isProvider || !await options.providerEligible?.(user.id)) {
+          return res.status(403).json({ code: "PROVIDER_NOT_ACTIVE", error: "Active providers only." });
+        }
+        await devices.register({
+          userId: user.id, appType: "provider", platform: "ios", environment: "development",
+          fcmToken: sandboxPrefix + parsed.data.apnsToken,
+        });
+        res.json({ enabled: mode === "sandbox" });
+      } catch (error) {
+        if (isMissingPushDevicesTable(error)) return pushStorageUnavailable(res);
+        next(new Error("Staging provider device registration failed"));
+      }
+    });
+    app.delete("/api/provider/staging-push", resolveUserFromBearer, async (req, res, next) => {
+      const user = authenticatedUser(req, res);
+      if (!user) return;
+      const parsed = sandboxDevice.safeParse(req.body);
+      if (!parsed.success) return invalidRequest(res);
+      try {
+        await devices.disableForUser(user.id, sandboxPrefix + parsed.data.apnsToken);
+        res.json({ success: true });
+      } catch { next(new Error("Staging provider device removal failed")); }
+    });
+  }
   app.post("/api/push-devices/register", resolveUserFromBearer, async (req, res, next) => {
     const user = authenticatedUser(req, res);
     if (!user) return;

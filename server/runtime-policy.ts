@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validateProviderAPNS } from "./staging-provider-apns";
 import type { PoolConfig } from "pg";
 
 export function postgresPoolConfig(env: NodeJS.ProcessEnv = process.env): PoolConfig {
@@ -27,6 +28,7 @@ export function postgresPoolConfig(env: NodeJS.ProcessEnv = process.env): PoolCo
 }
 
 export function assertStagingConfiguration(env: NodeJS.ProcessEnv = process.env): void {
+  validateProviderAPNS(env);
   if (env.APP_ENV !== "staging") {
     if (env.RAILWAY_PROJECT_ID) throw new Error("Railway deployment requires APP_ENV=staging in this preparation branch");
     return;

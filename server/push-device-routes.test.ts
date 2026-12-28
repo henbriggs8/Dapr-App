@@ -433,3 +433,36 @@ test("admin production test sends target only customer production devices for on
     server.close();
   }
 });
+
+test("sandbox registration binds an active provider, never echoes tokens and only removes the owner's token", async t => {
+  const env = {APP_ENV:"staging", STAGING_ISOLATION_CONFIRMED:"true", OUTBOUND_DELIVERY_MODE:"disabled",
+    PUSH_NOTIFICATION_ENVIRONMENT:"development", STAGING_PROVIDER_APNS_MODE:"register-only",
+    BOOKING_NOTIFICATION_DISPATCH_ENABLED:"false", PROVIDER_NOTIFICATION_DISPATCH_ENABLED:"false"};
+  const before = {...process.env};
+  Object.assign(process.env,env);
+  t.after(()=>{ for (const name of Object.keys(env)) {
+    if (before[name] === undefined) delete process.env[name]; else process.env[name]=before[name];
+  }});
+  let eligible = true;
+  const {server,devices,request,sendCalls}=await testServer(undefined,async id=>eligible && id===8);
+  t.after(()=>server.close());
+  const body={apnsToken:"0a".repeat(32), topic:"com.autodapper.provider.staging", environment:"development"};
+  const post=(patch={}, actor="provider",method="POST")=>request("/api/provider/staging-push",{
+    method,headers:{"content-type":"application/json","x-test-actor":actor},body:JSON.stringify({...body,...patch})});
+  assert.equal((await post({},"user")).status,403);
+  assert.equal((await post({},"")).status,401);
+  for (const change of [{environment:"production"},{topic:"invalid"},{apnsToken:"short"},{userId:7},{appType:"customer"}]) {
+    assert.equal((await post(change)).status,400);
+  }
+  eligible=false;
+  assert.equal((await post()).status,403);
+  assert.equal(devices.calls.length,0);
+  eligible=true;
+  assert.deepEqual(await (await post()).json(),{enabled:false});
+  assert.deepEqual(devices.calls[0].args,[{userId:8,fcmToken:"apns.sandbox."+body.apnsToken,platform:"ios",appType:"provider",environment:"development"}]);
+  process.env.STAGING_PROVIDER_APNS_MODE="off";
+  assert.equal((await post()).status,503);
+  assert.equal((await post({},"provider","DELETE")).status,200);
+  assert.deepEqual(devices.calls[1].args,[8,"apns.sandbox."+body.apnsToken]);
+  assert.deepEqual(sendCalls,[]);
+});

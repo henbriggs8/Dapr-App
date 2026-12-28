@@ -28,19 +28,34 @@ export async function dispatchProvider(executor: Pick<typeof db, "select">, prov
 
 type Pro = Awaited<ReturnType<typeof dispatchProvider>>;
 export function routeOffer(job: Offer, pro: Pro | undefined, now = new Date()): {distanceMiles: number | null} | null {
-  if (!pro || !evaluateProviderEligibility(pro, {now}).eligible || !pro.confirmed) return null;
+  if (!pro || !evaluateProviderEligibility(pro, {now}).eligible) return null;
   if (!pro.lastHeartbeatAt || pro.lastHeartbeatAt.getTime() > now.getTime() + 5000) return null;
+  if (!serviceAreaMatches(job, pro, now)) return null;
+  return travelRange(job, pro, now);
+}
+
+// iOS suspends heartbeats and GPS when closed. A generic ZIP alert grants no access
+// to a booking. Both the available list and the claim still require routeOffer.
+export function canAlertForOffer(job: Offer, pro: Pro | undefined, now = new Date()): boolean {
+  if (!pro || pro.currentStatus !== "online" ||
+      !evaluateProviderEligibility(pro, {requireOnline:false}).eligible ||
+      !serviceAreaMatches(job, pro, now)) return false;
+  if (job.serviceLatitude == null && job.serviceLongitude == null) return true;
+  if (!point(job.serviceLatitude, job.serviceLongitude)) return false;
+  return !validFix(pro.lastLocationUpdate, now.getTime(), 15 * 60_000) || travelRange(job, pro, now) !== null;
+}
+
+function serviceAreaMatches(job: Offer, pro: Pro, now: Date) {
+  if (!pro.confirmed) return false;
   if (job.status !== "confirmed" || !job.isPaid || job.providerId != null || job.slotReservationReleasedAt ||
       !paidBookingStates.includes(job.paymentStatus ?? "") ||
-      job.userId === pro.id || providerHasPassed(job.previousProviders, pro.id)) return null;
+      job.userId === pro.id || providerHasPassed(job.previousProviders, pro.id)) return false;
   const zip = serviceStreetZIP(job.serviceLocation);
-  if (!zip || !pro.zips?.includes(zip)) return null;
+  if (!zip || !pro.zips?.includes(zip)) return false;
   const day = job.fulfillmentMode === "asap" ? now : new Date(`${job.date}T12:00:00-07:00`);
-  if (!Number.isFinite(day.getTime())) return null;
+  if (!Number.isFinite(day.getTime())) return false;
   const weekday = new Intl.DateTimeFormat("en-US", {timeZone:"America/Phoenix", weekday:"short"}).format(day);
-  if (["Sat","Sun"].includes(weekday) ? !pro.weekends : !pro.weekdays) return null;
-
-  return travelRange(job, pro, now);
+  return ["Sat","Sun"].includes(weekday) ? pro.weekends : pro.weekdays;
 }
 
 export function travelRange(

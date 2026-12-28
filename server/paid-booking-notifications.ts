@@ -1,11 +1,12 @@
 import { and, asc, eq, inArray, lt, or, sql, type SQL } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import { bookings, notificationEvents, services, users, vehicles } from "@shared/schema";
+import { bookings, notificationEvents, pushDevices, services, users, vehicles } from "@shared/schema";
 import { db } from "./db";
 import { sendPaidBookingEmail } from "./email-service";
 import { DatabasePushDeviceRepository, type PushEnvironment } from "./push-device-repository";
 import { PushService } from "./push-service";
-import { dispatchProvider, routeOffer } from "./garage-routing";
+import { canAlertForOffer, dispatchProvider, routeOffer } from "./garage-routing";
+import { alertLifetime, providerAPNSMode, sandboxPrefix, sendStagingAlert } from "./staging-provider-apns";
 
 const STALE_PROCESSING_MS = 10 * 60 * 1000;
 const FAILURE_SUMMARY_MAX_LENGTH = 500;
@@ -206,6 +207,72 @@ async function sendClaimedDelivery(event: typeof notificationEvents.$inferSelect
   return sendProviderPush(event);
 }
 
+// Separate queue types keep old Firebase jobs, customer notifications and admin
+// email out of staging delivery. Never include a token in metadata or logs.
+export async function deliverStagingOffer(
+  event: typeof notificationEvents.$inferSelect,
+  send = sendStagingAlert,
+) {
+  if (providerAPNSMode() !== "sandbox" || event.provider !== "apns-sandbox" ||
+      event.channel !== "push" || event.eventType !== "provider.job_available" || !event.bookingId) {
+    throw new Error("Staging offer channel disabled");
+  }
+  const expires = event.createdAt.getTime() + alertLifetime;
+  if (expires <= Date.now()) return {messageId:"skipped:expired"};
+  const [job] = await db.select().from(bookings).where(eq(bookings.id, event.bookingId)).limit(1);
+  if (!job?.isPaid || job.status !== "confirmed" || job.providerId != null) return {messageId:"skipped:unavailable"};
+  const deviceFilter = and(eq(pushDevices.appType, "provider"), eq(pushDevices.platform, "ios"),
+    eq(pushDevices.environment, "development"), eq(pushDevices.notificationsEnabled, true),
+    sql`${pushDevices.fcmToken} LIKE ${sandboxPrefix + "%"}`);
+  if (event.notificationType === "staging_offer_fanout") {
+    const devices = await db.select({id:pushDevices.id, userId:pushDevices.userId}).from(pushDevices)
+      .innerJoin(users, eq(users.id, pushDevices.userId))
+      .where(and(deviceFilter, eq(users.currentStatus, "online"), eq(users.isProvider, true)));
+    let queued = 0;
+    for (const device of devices) {
+      if (!canAlertForOffer(job, await dispatchProvider(db, device.userId))) continue;
+      const rows = await db.insert(notificationEvents).values({
+        eventType:event.eventType, bookingId:job.id, userId:job.userId, providerId:device.userId,
+        recipient:"device:" + device.id, channel:"push", provider:"apns-sandbox",
+        notificationType:"staging_offer_device", status:"pending", createdAt:event.createdAt,
+        idempotencyKey:"apns-sandbox:" + job.id + ":" + device.id, metadata:{deviceId:device.id},
+      }).onConflictDoNothing({target:notificationEvents.idempotencyKey}).returning({id:notificationEvents.id});
+      queued += rows.length;
+    }
+    return {messageId:"sandbox-queued:" + queued};
+  }
+  const deviceId = (event.metadata as {deviceId?: number} | null)?.deviceId;
+  if (event.notificationType !== "staging_offer_device" || !event.providerId || !deviceId ||
+      !Number.isSafeInteger(deviceId) || !canAlertForOffer(job, await dispatchProvider(db, event.providerId))) {
+    return {messageId:"skipped:ineligible"};
+  }
+  // Re-read the device on every attempt. A sign-out or account transfer invalidates the claim.
+  const owned = and(deviceFilter, eq(pushDevices.id, deviceId), eq(pushDevices.userId, event.providerId));
+  const [device] = await db.select({token:pushDevices.fcmToken}).from(pushDevices).where(owned);
+  if (!device) return {messageId:"skipped:device"};
+  const result = await send(device.token.slice(sandboxPrefix.length), job.id, expires);
+  if (result === "invalid") {
+    await db.update(pushDevices).set({notificationsEnabled:false, updatedAt:new Date()}).where(owned);
+    return {messageId:"skipped:invalid-device"};
+  }
+  return {messageId:"apns-sandbox:accepted"};
+}
+
+let sendingStagingAlerts = false;
+export async function dispatchStagingOffers() {
+  if (providerAPNSMode() !== "sandbox" || sendingStagingAlerts) return;
+  sendingStagingAlerts = true;
+  try {
+    await dispatchNotificationBatch(and(
+      eq(notificationEvents.provider, "apns-sandbox"), eq(notificationEvents.channel, "push"),
+      eq(notificationEvents.eventType, "provider.job_available"),
+      inArray(notificationEvents.notificationType, ["staging_offer_fanout", "staging_offer_device"]),
+    )!, event => deliverStagingOffer(event), 25);
+  } finally {
+    sendingStagingAlerts = false;
+  }
+}
+
 /** Runs a bounded outbox pass. It is safe to call after every paid transition
  * and on a timer; the durable claim and idempotency key do the deduplication. */
 export async function dispatchPaidBookingNotifications(
@@ -243,10 +310,17 @@ export async function dispatchNotificationBatch(filter: SQL,
         sentAt: new Date(),
         claimToken: null,
       }).where(and(eq(notificationEvents.id, event.id), eq(notificationEvents.status, "processing"), eq(notificationEvents.claimToken, event.claimToken)));
-      console.log(`[notification] ${event.notificationType} delivered (event ${event.id})`);
+      if (event.provider === "apns-sandbox") {
+        console.log(`[notification] ${event.notificationType} ${messageId} (event ${event.id})`);
+      } else {
+        console.log(`[notification] ${event.notificationType} delivered (event ${event.id})`);
+      }
     } catch (error) {
-      const summary = safeErrorSummary(error);
-      const delayMs = Math.min(RETRY_CAP_MS, 30_000 * (2 ** Math.min(event.attemptCount, 7)));
+      const sandbox = event.provider === "apns-sandbox";
+      const summary = sandbox && !(error instanceof Error && /^Staging APNs request failed \(HTTP \d{3}\)$/.test(error.message))
+        ? "Sandbox alert dispatch failed" : safeErrorSummary(error);
+      const delayMs = sandbox ? 5_000 * (2 ** Math.min(event.attemptCount, 4))
+        : Math.min(RETRY_CAP_MS, 30_000 * (2 ** Math.min(event.attemptCount, 7)));
       await db.update(notificationEvents).set({
         status: "failed",
         errorMessage: summary,

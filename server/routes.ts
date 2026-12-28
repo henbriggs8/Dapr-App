@@ -38,7 +38,8 @@ import { DatabasePushDeviceRepository } from "./push-device-repository";
 import { PushService } from "./push-service";
 import { registerPushDeviceRoutes } from "./push-device-routes";
 import { createBookingNotifier, lifecycleEventForStatusChange } from "./booking-notifications";
-import { dispatchNotificationBatch, getBookingNotificationEvents, runPaidBookingNotificationDispatch } from "./paid-booking-notifications";
+import { dispatchNotificationBatch, dispatchStagingOffers, getBookingNotificationEvents, runPaidBookingNotificationDispatch } from "./paid-booking-notifications";
+import { providerAPNSMode } from "./staging-provider-apns";
 import { loadProviderEligibility, setProviderAvailability, touchProviderHeartbeat } from "./provider-eligibility";
 import { approveLegacyProvider, LegacyProviderApprovalError } from "./legacy-provider-approval";
 import { passMarketplaceBooking } from "./provider-marketplace";
@@ -299,6 +300,13 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   });
 
   httpServer.once("dapr:shutdown", () => { clearInterval(dispatchTimer); realtime.close(); });
+  if (providerAPNSMode() === "sandbox") {
+    const timer = setInterval(() => {
+      void dispatchStagingOffers().catch(() => console.error("[notification] Staging alert queue unavailable"));
+    }, 5_000).unref();
+    httpServer.once("dapr:shutdown", () => clearInterval(timer));
+    httpServer.once("close", () => clearInterval(timer));
+  }
   httpServer.once("close", () => clearInterval(dispatchTimer));
 
   const sendBookingEvent = (booking: { userId: number; providerId?: number | null }, payload: unknown) => {

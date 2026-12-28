@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Booking } from "@shared/schema";
-import { routeOffer, type dispatchProvider } from "./garage-routing";
+import { canAlertForOffer, routeOffer, type dispatchProvider } from "./garage-routing";
 import { customerVisit, drivingRoute, forgetRoute, point, readLocation, readTripLocation, retainRoute, trackingSnapshot } from "./live-tracking";
 
 const now = new Date("2026-12-17T02:00:00.000Z");
@@ -132,5 +132,19 @@ test("customer GPS and ETA stop at arrival, cancellation, loss of assignment or 
     assert.equal(safe.providerLongitude, null);
     assert.equal(safe.estimatedArrival, null);
     assert.equal(safe.lastLocationUpdate, null);
+  }
+});
+
+test("staging job alerts respect provider choice, paid status, territory, radius and reassignment", () => {
+  const asleep={...pro,lastHeartbeatAt:new Date(stamp(-7200)),lastLocationUpdate:stamp(-7200)};
+  assert.ok(canAlertForOffer(job,asleep,now));
+  assert.equal(routeOffer(job,asleep,now),null);
+  for (const change of [{currentStatus:"offline"},{currentStatus:"inactive"},{applicationStatus:"pending"},
+    {isProvider:false},{confirmed:null},{zips:["85233"]},{weekdays:false},{latitude:34,lastLocationUpdate:stamp(-5)}]) {
+    assert.ok(!canAlertForOffer(job,{...asleep,...change},now));
+  }
+  for (const change of [{status:"cancelled"},{paymentStatus:"failed"},{isPaid:false},{providerId:88},
+    {userId:pro.id},{previousProviders:[pro.id]},{date:"2026-12-19"},{serviceLatitude:NaN}]) {
+    assert.ok(!canAlertForOffer({...job,...change},asleep,now));
   }
 });

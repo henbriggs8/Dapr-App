@@ -2,6 +2,7 @@ import { requireMatchingAddress, vehicleSummary } from "./garage-records";
 import { requireServiceAddress } from "./customer-service-area";
 import { requireGarageIntake } from "./garage-release";
 import { stagingStripePublishableKey } from "./runtime-policy";
+import { providerAPNSMode } from "./staging-provider-apns";
 import { requireRebookSelection, rebookWindows, scheduledCapacityLock, scheduledProviderCapacity, scheduledStartIsFuture, type RebookingContext } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { createHash, randomUUID } from "node:crypto";
@@ -40,8 +41,8 @@ function paidBookingOutboxRows(booking: Booking, paymentReference: string) {
     providerId: null,
     recipient: "provider_marketplace",
     channel: "push",
-    provider: "firebase",
-    notificationType: "provider_job_available_fanout",
+    provider: providerAPNSMode() === "sandbox" ? "apns-sandbox" : "firebase",
+    notificationType: providerAPNSMode() === "sandbox" ? "staging_offer_fanout" : "provider_job_available_fanout",
     status: "pending",
     idempotencyKey: `booking.payment_completed:${booking.id}:provider_job_available`,
     metadata: { event: "provider.job_available", bookingId: String(booking.id) },
