@@ -1,14 +1,17 @@
+import { requireMatchingAddress, vehicleSummary } from "./garage-records";
 import { requireServiceAddress } from "./customer-service-area";
-import { requireRebookSelection, rebookWindows, scheduledCapacityLock, scheduledProviderCapacity, serviceZip, type RebookingContext } from "./rebooking";
+import { requireGarageIntake } from "./garage-release";
+import { stagingStripePublishableKey } from "./runtime-policy";
+import { requireRebookSelection, rebookWindows, scheduledCapacityLock, scheduledProviderCapacity, scheduledStartIsFuture, type RebookingContext } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ADD_ONS_BY_ID, resolveBookingAddOns } from "@shared/add-ons";
-import { bookingQuotes, bookings, notificationEvents, referrals, services, timeSlots, users, vehicles, type Booking } from "@shared/schema";
+import { bookingQuotes, bookings, notificationEvents, referrals, savedAddresses, services, timeSlots, users, vehicles, type Booking } from "@shared/schema";
 import { db } from "./db";
 import { NativeContractError } from "./native-contract-error";
-import { assertBookingPaymentOpen } from "./unpaid-booking-cancellation";
+import { assertBookingPaymentOpen } from "./booking-cancellation";
 import { applyPromoCode, calculateQuoteDiscounts, resolvePromoCode, type PromoCodeDefinition } from "./promo-codes";
 
 export { NativeContractError } from "./native-contract-error";
@@ -48,6 +51,7 @@ function paidBookingOutboxRows(booking: Booking, paymentReference: string) {
 const nativeQuoteCommonSchema = z.object({
   serviceId: z.number().int().positive(),
   vehicleId: z.number().int().positive(),
+  savedAddressId: z.number().int().positive().optional(),
   serviceLocation: z.string().trim().min(1),
   serviceLocationType: z.enum(["home", "work", "other"]),
   serviceLatitude: z.number().finite().nullable().optional(),
@@ -120,6 +124,9 @@ function withPromoMetadata(
 export function serializeQuote(quote: NativeQuote) {
   return {
     quoteId: quote.id,
+    supportsPaymentRecovery: true,
+    stagingPublishableKey: stagingStripePublishableKey(),
+    estimatedDurationMinutes: quote.scheduledDurationMinutes,
     serviceId: quote.serviceId,
     timeSlotId: quote.timeSlotId,
     vehicleId: quote.vehicleId,
@@ -147,7 +154,7 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
   const catalog = await db.select().from(services).orderBy(asc(services.id));
   const service = catalog.find(s => s.id === input.serviceId);
   requireBookableService(service, catalog);
-  requireServiceAddress(input.serviceLocation);
+  const zip = requireServiceAddress(input.serviceLocation);
   const [existing] = await db.select().from(bookingQuotes).where(and(
     eq(bookingQuotes.userId, userId),
     eq(bookingQuotes.idempotencyKey, idempotencyKey),
@@ -159,25 +166,39 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
     return withPromoMetadata(existing, promo);
   }
 
+  requireGarageIntake(input.savedAddressId, !!rebooking);
   if (rebooking) {
     if (input.fulfillmentMode !== "scheduled") throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "Choose a published appointment.");
-    const { address, zip, duration } = await requireRebookSelection(db, userId, { ...input, ...rebooking });
+    const { address } = await requireRebookSelection(db, userId, { ...input, ...rebooking });
     if (input.serviceLocation !== address.address) throw new NativeContractError(409, "ADDRESS_CHANGED", "Your saved address changed. Review it again.");
     input.serviceLocationType = address.label === "home" || address.label === "work" ? address.label : "other";
-    input.serviceLatitude = input.serviceLongitude = null;
-    if (!(await rebookWindows(db, zip, duration, input.vehicleId, input.timeSlotId)).length) {
-      throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "That window is no longer available for this address.");
-    }
+    input.savedAddressId = address.id;
   }
 
+  if (input.savedAddressId != null) {
+    const [saved] = await db.select().from(savedAddresses).where(and(
+      eq(savedAddresses.userId, userId), eq(savedAddresses.id, input.savedAddressId)));
+    const address = requireMatchingAddress(saved, userId, input.serviceLocation);
+    input.serviceLocationType = address.label === "home" || address.label === "work" ? address.label : "other";
+    input.serviceLatitude = address.latitude;
+    input.serviceLongitude = address.longitude;
+  }
   const [vehicle] = await db.select().from(vehicles).where(eq(vehicles.id, input.vehicleId)).limit(1);
   if (!vehicle || vehicle.userId !== userId) throw new NativeContractError(403, "VEHICLE_ACCESS_DENIED", "Vehicle does not belong to this account.");
+  const uniqueAddOnIds = input.addOnIds.filter((id, index, ids) => ids.indexOf(id) === index);
+  const invalidAddOnIds = uniqueAddOnIds.filter(id => !ADD_ONS_BY_ID[id]);
+  if (invalidAddOnIds.length) throw new NativeContractError(400, "INVALID_ADD_ON", `Unknown add-on IDs: ${invalidAddOnIds.join(", ")}`);
+  const resolved = resolveBookingAddOns(uniqueAddOnIds);
+  const subtotalCents = Math.round((service.price + resolved.addOnTotal) * 100);
+
   let timeSlotId: number | null = null;
   let windowEndTime: string | undefined;
   let quoteDate: string;
   let quoteTime: string;
   if (input.fulfillmentMode === "scheduled") {
-    const [slot] = await db.select().from(timeSlots).where(eq(timeSlots.id, input.timeSlotId)).limit(1);
+    const [slot] = input.savedAddressId != null
+      ? await rebookWindows(db, zip, service.duration + resolved.addOnDurationMinutes, input.vehicleId, input.timeSlotId)
+      : await db.select().from(timeSlots).where(eq(timeSlots.id, input.timeSlotId)).limit(1);
     if (!slot || !slot.isPublished || !slot.isAvailable || slot.currentBookings >= slot.maxBookings) {
       throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The selected published time slot is no longer available.");
     }
@@ -193,12 +214,6 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
     quoteDate = dateInPhoenix(new Date());
     quoteTime = "ASAP";
   }
-
-  const uniqueAddOnIds = input.addOnIds.filter((id, index, ids) => ids.indexOf(id) === index);
-  const invalidAddOnIds = uniqueAddOnIds.filter(id => !ADD_ONS_BY_ID[id]);
-  if (invalidAddOnIds.length) throw new NativeContractError(400, "INVALID_ADD_ON", `Unknown add-on IDs: ${invalidAddOnIds.join(", ")}`);
-  const resolved = resolveBookingAddOns(uniqueAddOnIds);
-  const subtotalCents = Math.round((service.price + resolved.addOnTotal) * 100);
 
   let availableReferralDiscountCents = 0;
   let referralCreditBalanceCents = 0;
@@ -227,9 +242,11 @@ export async function createNativeQuote(userId: number, idempotencyKey: string, 
   } = discountCalculation;
   const now = new Date();
   const [quote] = await db.insert(bookingQuotes).values({
+    scheduledDurationMinutes: service.duration + resolved.addOnDurationMinutes,
     rebooking: rebooking ? { ...rebooking, windowEndTime, promoCode: promo?.code } : null,
     id: randomUUID(), userId, idempotencyKey, requestFingerprint,
     serviceId: input.serviceId, timeSlotId, vehicleId: input.vehicleId,
+    savedAddressId: input.savedAddressId, vehicleSummary: vehicleSummary(vehicle),
     serviceLocation: input.serviceLocation, serviceLocationType: input.serviceLocationType,
     serviceLatitude: input.serviceLatitude ?? null, serviceLongitude: input.serviceLongitude ?? null,
     date: quoteDate, time: quoteTime, priceTier: service.category,
@@ -258,18 +275,49 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
       const [booking] = await tx.select().from(bookings).where(eq(bookings.id, quote.bookingId)).limit(1);
       if (booking) return booking;
     }
+    // Recheck inside the reservation transaction. A pre-pause quote cannot take
+    // a new slot, but retrying a committed booking above must return the original.
+    requireGarageIntake(quote.savedAddressId, !!quote.rebooking);
+    // The account lock above serializes fresh quotes across devices. Replays of
+    // the same key/quote returned above, before checking for another open hold.
+    if (quote.savedAddressId != null) {
+      const [open] = await tx.select({ pendingId: bookings.id }).from(bookings).where(and(
+        eq(bookings.userId, userId), eq(bookings.vehicleId, quote.vehicleId),
+        eq(bookings.serviceId, quote.serviceId), eq(bookings.status, "awaiting_payment"),
+        quote.timeSlotId == null ? isNull(bookings.timeSlotId) : eq(bookings.timeSlotId, quote.timeSlotId),
+        eq(bookings.isPaid, false), isNull(bookings.slotReservationReleasedAt),
+        sql`${bookings.quoteId} is not null and ${bookings.paymentStatus} in ('pending','payment_pending')`,
+      )).limit(1);
+      if (open) throw new NativeContractError(409, "CHECKOUT_PENDING", "Check the existing payment in Bookings first.");
+    }
     if (quote.fulfillmentMode === "scheduled") await tx.execute(scheduledCapacityLock);
     if (new Date(quote.expiresAt).getTime() <= Date.now()) throw new NativeContractError(410, "QUOTE_EXPIRED", "Quote has expired.");
 
     const catalog = await tx.select().from(services).orderBy(asc(services.id));
     const service = catalog.find(s => s.id === quote.serviceId);
     requireBookableService(service, catalog);
-    requireServiceAddress(quote.serviceLocation);
+    const zip = requireServiceAddress(quote.serviceLocation);
+    if (quote.savedAddressId != null) {
+      const [saved] = await tx.select().from(savedAddresses).where(and(
+        eq(savedAddresses.id, quote.savedAddressId), eq(savedAddresses.userId, userId)));
+      const current = requireMatchingAddress(saved, userId, quote.serviceLocation);
+      if ((current.latitude ?? null) !== quote.serviceLatitude || (current.longitude ?? null) !== quote.serviceLongitude) {
+        throw new NativeContractError(409, "ADDRESS_CHANGED", "The service pin changed. Review a new quote.");
+      }
+    }
 
+    const extras = resolveBookingAddOns(quote.addOnIds);
+    const scheduledMinutes = service.duration + extras.addOnDurationMinutes;
+    if (quote.savedAddressId != null && Math.round((service.price + extras.addOnTotal) * 100) !== quote.subtotalCents) {
+      throw new NativeContractError(409, "QUOTE_STALE", "The service price changed. Review a new quote.");
+    }
+    if (quote.scheduledDurationMinutes != null && quote.scheduledDurationMinutes !== scheduledMinutes) {
+      throw new NativeContractError(409, "QUOTE_STALE", "Service duration changed. Review the updated appointment.");
+    }
     const now = new Date();
     if (quote.rebooking) {
       const addOnIds = z.array(z.string()).parse(quote.addOnIds);
-      const { address, zip, duration } = await requireRebookSelection(tx, userId, {
+      const { address } = await requireRebookSelection(tx, userId, {
         ...quote.rebooking, vehicleId: quote.vehicleId, serviceId: quote.serviceId, addOnIds,
       });
       if (address.address !== quote.serviceLocation) throw new NativeContractError(409, "ADDRESS_CHANGED", "Your address changed. Review a new quote.");
@@ -278,19 +326,31 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
       if (subtotal !== quote.subtotalCents || (promo && applyPromoCode(promo, subtotal).totalAmountCents !== quote.totalAmountCents)) {
         throw new NativeContractError(409, "QUOTE_STALE", "The current price changed. Review the new total.");
       }
+    }
+    // Both Garage and Book Again must still fit the provider's schedule after
+    // obtaining the shared lock. An availability response never holds a slot.
+    if (quote.fulfillmentMode === "scheduled" && (quote.rebooking || quote.savedAddressId != null)) {
       if (quote.timeSlotId == null) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "Choose a published window.");
-      const [slot] = await rebookWindows(tx, zip, duration, quote.vehicleId, quote.timeSlotId);
-      if (!slot || slot.date !== quote.date || slot.startTime !== quote.time || slot.endTime !== quote.rebooking.windowEndTime) {
+      const [slot] = await rebookWindows(tx, zip, scheduledMinutes, quote.vehicleId, quote.timeSlotId);
+      if (!slot || slot.date !== quote.date || slot.startTime !== quote.time ||
+          (quote.rebooking && slot.endTime !== quote.rebooking.windowEndTime)) {
         throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "That window is no longer available. Choose another time.");
       }
       const [duplicate] = await tx.select({ id: bookings.id }).from(bookings).where(and(
         eq(bookings.userId, userId), eq(bookings.vehicleId, quote.vehicleId), eq(bookings.timeSlotId, quote.timeSlotId),
         sql`${bookings.status} in ('pending','awaiting_payment','payment_pending','scheduled','confirmed','matching','assigned','accepted','on_the_way','arrived','in_progress')`,
+        isNull(bookings.slotReservationReleasedAt),
         sql`(${bookings.isPaid} or ${bookings.paymentExpiresAt}::timestamptz > now() or (left(${bookings.stripeSessionId}, 3) = 'pi_' and ${bookings.slotReservationReleasedAt} is null))`,
       )).limit(1);
       if (duplicate) throw new NativeContractError(409, "DUPLICATE_APPOINTMENT", "This vehicle already has a booking for this window.");
     }
     let slotReservedAt: string | null = null;
+    const [vehicle] = await tx.select().from(vehicles).where(eq(vehicles.id, quote.vehicleId)).limit(1);
+    if (!vehicle || vehicle.userId !== userId) throw new NativeContractError(403, "VEHICLE_ACCESS_DENIED", "Vehicle does not belong to this account.");
+    if (quote.vehicleSummary && quote.vehicleSummary !== vehicleSummary(vehicle)) {
+      throw new NativeContractError(409, "QUOTE_STALE", "Your vehicle changed. Review a new quote.");
+    }
+
     if (quote.fulfillmentMode === "scheduled") {
       if (quote.timeSlotId == null) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The scheduled quote has no time slot.");
       // Scheduled capacity remains atomic. PostgreSQL rechecks the conditions
@@ -299,19 +359,18 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
         currentBookings: sql`${timeSlots.currentBookings} + 1`,
       }).where(and(
         eq(timeSlots.id, quote.timeSlotId),
-        quote.rebooking ? and(eq(timeSlots.date, quote.date), eq(timeSlots.startTime, quote.time), eq(timeSlots.endTime, quote.rebooking.windowEndTime!)) : undefined,
+        eq(timeSlots.date, quote.date), eq(timeSlots.startTime, quote.time),
+        quote.rebooking || quote.savedAddressId != null ? scheduledStartIsFuture : undefined,
+        quote.rebooking ? eq(timeSlots.endTime, quote.rebooking.windowEndTime!) : undefined,
         eq(timeSlots.isPublished, true),
         eq(timeSlots.isAvailable, true),
         lt(timeSlots.currentBookings, timeSlots.maxBookings),
-        quote.rebooking ? undefined : scheduledProviderCapacity(serviceZip(quote.serviceLocation),
-          service.duration + resolveBookingAddOns(quote.addOnIds).addOnDurationMinutes, quote.vehicleId, "standard"),
+        quote.rebooking || quote.savedAddressId != null ? undefined : scheduledProviderCapacity(zip,
+          scheduledMinutes, quote.vehicleId, "standard"),
       )).returning();
       if (!slot) throw new NativeContractError(409, "TIME_SLOT_UNAVAILABLE", "The selected time slot is no longer available.");
       slotReservedAt = now.toISOString();
     }
-    const [vehicle] = await tx.select().from(vehicles).where(eq(vehicles.id, quote.vehicleId)).limit(1);
-    if (!vehicle || vehicle.userId !== userId) throw new NativeContractError(403, "VEHICLE_ACCESS_DENIED", "Vehicle does not belong to this account.");
-
     if (quote.referralDiscountCents > 0) {
       const [claimed] = await tx.update(referrals).set({ discountStatus: "applied" }).where(and(
         eq(referrals.referredUserId, userId), eq(referrals.discountStatus, "available"),
@@ -326,7 +385,9 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
     }
 
     const [booking] = await tx.insert(bookings).values({
+      vehicleSummary: vehicleSummary(vehicle),
       userId, providerId: null, serviceId: quote.serviceId, timeSlotId: quote.timeSlotId, vehicleId: quote.vehicleId,
+      scheduledDurationMinutes: scheduledMinutes,
       bookingRef: bookingReference(), status: "awaiting_payment", priceTier: quote.priceTier,
       timestamp: now.toISOString(), serviceLocation: quote.serviceLocation, serviceLocationType: quote.serviceLocationType,
       serviceLatitude: quote.serviceLatitude, serviceLongitude: quote.serviceLongitude, date: quote.date, time: quote.time,
@@ -346,11 +407,15 @@ export async function createBookingFromQuote(userId: number, quoteId: string, id
   });
 }
 
-export async function refundReferralCreditsForFailedPayment(bookingId: number, paymentStatus: "payment_failed" | "payment_cancelled" | "payment_expired") {
+export async function refundReferralCreditsForFailedPayment(bookingId: number, paymentStatus: "payment_failed" | "payment_cancelled" | "payment_expired", expectedIntent?: string | null) {
   return db.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(${bookingId})`);
     const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
-    if (!booking || booking.isPaid) return booking;
+    if (!booking || booking.isPaid || booking.status === "cancelled"
+        || ["payment_cancelled", "payment_expired", "payment_failed"].includes(booking.paymentStatus ?? "")) return booking;
+    // A status read can race the first attachment. Only release the reservation
+    // for the same intent (or absence of one) that was actually reconciled.
+    if (expectedIntent !== undefined && booking.stripeSessionId !== expectedIntent) return booking;
     const now = new Date().toISOString();
     if (booking.timeSlotId != null && booking.slotReservedAt && !booking.slotReservationReleasedAt) {
       await tx.update(timeSlots).set({
@@ -366,7 +431,8 @@ export async function refundReferralCreditsForFailedPayment(bookingId: number, p
     ));
     const [updated] = await tx.update(bookings).set({
       paymentStatus,
-      referralCreditRefundedAt: booking.referralCreditAppliedCents > 0 ? now : booking.referralCreditRefundedAt,
+      ...(paymentStatus === "payment_cancelled" ? {status: "cancelled", currentStage: "cancelled"} : {}),
+      referralCreditRefundedAt: booking.referralCreditAppliedCents > 0 ? booking.referralCreditRefundedAt ?? now : booking.referralCreditRefundedAt,
       slotReservationReleasedAt: booking.slotReservedAt && !booking.slotReservationReleasedAt ? now : booking.slotReservationReleasedAt,
     }).where(eq(bookings.id, bookingId)).returning();
     return updated;
@@ -375,10 +441,11 @@ export async function refundReferralCreditsForFailedPayment(bookingId: number, p
 
 // Enter through the same Stripe reconciliation used by customer status polling.
 // An abandoned checkout releases its capacity only once its intent is safe to close.
-export async function reconcileExpiredRebooks(afterId = 0) {
+export async function reconcileExpiredNativeCheckouts(afterId = 0) {
   const pending = await db.select({ id: bookings.id, userId: bookings.userId }).from(bookings)
     .innerJoin(bookingQuotes, eq(bookings.quoteId, bookingQuotes.id)).where(and(
-      sql`${bookingQuotes.rebooking} is not null`, eq(bookings.isPaid, false), eq(bookings.status, "awaiting_payment"),
+      eq(bookings.isPaid, false), eq(bookings.status, "awaiting_payment"),
+      sql`${bookings.paymentStatus} in ('pending', 'payment_pending')`,
       isNull(bookings.slotReservationReleasedAt), gt(bookings.id, afterId),
       lt(bookings.paymentExpiresAt, new Date().toISOString()),
     )).orderBy(asc(bookings.id)).limit(20);
@@ -386,65 +453,84 @@ export async function reconcileExpiredRebooks(afterId = 0) {
   return pending.length === 20 ? pending[pending.length - 1].id : 0;
 }
 
-export async function nativePaymentStatus(userId: number, bookingId: number) {
-  let [booking] = await db.select().from(bookings).where(and(eq(bookings.id, bookingId), eq(bookings.userId, userId))).limit(1);
+type PaymentResolution = "confirmed" | "retryable" | "requires_action" | "still_verifying" | "closed";
+
+export function paymentReview(booking: Booking, resolution: PaymentResolution = "still_verifying") {
+  const closed = booking.status === "cancelled" || !!booking.slotReservationReleasedAt ||
+    ["payment_cancelled", "payment_failed", "payment_expired", "canceled", "cancelled", "failed", "expired"].includes(booking.paymentStatus ?? "");
+  const state = closed ? "closed" : booking.isPaid ? "confirmed" : resolution;
+  return {
+    booking,
+    status: {
+      bookingId: booking.id, bookingStatus: booking.status, paymentStatus: booking.paymentStatus,
+      isPaid: booking.isPaid, reconciliationStatus: state, currency: "usd",
+      amountCents: booking.amount ?? Math.round((booking.totalPrice ?? 0) * 100),
+      paymentExpiresAt: booking.paymentExpiresAt, stagingPublishableKey: stagingStripePublishableKey(),
+    },
+  };
+}
+
+// The same decision is used for status checks, opening a sheet, expiry and
+// explicit abandonment. A failed Stripe read never grants permission to retry.
+export async function reviewNativePayment(userId: number, bookingId: number, abandon = false) {
+  const [booking] = await db.select().from(bookings).where(and(eq(bookings.id, bookingId), eq(bookings.userId, userId))).limit(1);
   if (!booking) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
-  if (!booking.isPaid && booking.stripeSessionId?.startsWith("pi_")) {
-    let succeededIntentId: string | undefined;
-    try {
-      const { cancelExpiredNativeIntent, nativePaymentIntentDisposition, retrievePaymentSheetIntent, validateNativePaymentIntent } = await import("./payment-service");
-      const intent = await retrievePaymentSheetIntent(booking.stripeSessionId);
-      const [owner] = await db.select({ stripeCustomerId: users.stripeCustomerId }).from(users).where(eq(users.id, userId)).limit(1);
-      const validation = validateNativePaymentIntent(intent, {
-        paymentIntentId: booking.stripeSessionId,
-        bookingId: booking.id,
-        amountCents: booking.amount ?? Math.round((booking.totalPrice ?? 0) * 100),
-        currency: "usd",
-        customerId: owner?.stripeCustomerId ?? null,
-      });
-      if (!validation.valid) {
-        console.warn("[Stripe] Native payment reconciliation validation blocked", {
-          bookingId: booking.id,
-          intentRef: `pi_…${intent.id.slice(-6)}`,
-          status: intent.status,
-          issues: validation.issues,
-        });
-        return booking;
-      }
-      const disposition = nativePaymentIntentDisposition(intent);
-      if (disposition === "paid") {
-        succeededIntentId = intent.id;
-      } else if (disposition === "closed") {
-        return refundReferralCreditsForFailedPayment(booking.id, "payment_cancelled");
-      } else if (disposition === "unavailable") {
-        // Settlement/capture or an interrupted Stripe read can outlast our
-        // checkout timer. Keep the hold until Stripe gives a terminal result.
-        return booking;
-      } else if (booking.paymentExpiresAt && Date.parse(booking.paymentExpiresAt) <= Date.now()) {
-        const cancelled = await cancelExpiredNativeIntent(intent.id);
-        if (cancelled.status !== "canceled") return booking;
-      }
-    } catch (error) {
-      const stripeError = error as { name?: unknown; type?: unknown; code?: unknown };
-      console.error("[Stripe] Native payment reconciliation failed", {
-        bookingId: booking.id,
-        errorType: typeof stripeError.type === "string"
-          ? stripeError.type
-          : (typeof stripeError.name === "string" ? stripeError.name : "unknown"),
-        errorCode: typeof stripeError.code === "string" ? stripeError.code : undefined,
-      });
-      return booking;
-    }
-    if (succeededIntentId) {
-      const paid = await markNativeBookingPaid(booking.id, succeededIntentId);
-      if (!paid) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
-      booking = paid.booking;
-    }
+  const unresolved = paymentReview(booking);
+  if (unresolved.status.reconciliationStatus !== "still_verifying") return unresolved;
+  if (!booking.quoteId || booking.status !== "awaiting_payment" || booking.providerId != null) return unresolved;
+  if (booking.amount == null || !Number.isSafeInteger(booking.amount) || booking.amount < 0 ||
+      !["pending", "payment_pending"].includes(booking.paymentStatus ?? "")) return unresolved;
+  const expiresAt = Date.parse(booking.paymentExpiresAt ?? "");
+  if (!Number.isFinite(expiresAt)) return unresolved;
+  const expired = expiresAt <= Date.now();
+  const intentId = booking.stripeSessionId;
+  const close = async (reason: "payment_cancelled" | "payment_expired") => {
+    // If another request attached an intent or won payment in the meantime,
+    // keep the hold and return the winner's actual state.
+    const result = await refundReferralCreditsForFailedPayment(booking.id, reason, intentId);
+    return result ? paymentReview(result) : unresolved;
+  };
+  if (!intentId) {
+    if (booking.paymentId || booking.paymentIntentIdempotencyKey || booking.paymentUrl) return unresolved;
+    if (expired || abandon) return close(expired ? "payment_expired" : "payment_cancelled");
+    return paymentReview(booking, "retryable");
   }
-  if (!booking.isPaid && booking.paymentExpiresAt && new Date(booking.paymentExpiresAt).getTime() <= Date.now() && booking.paymentStatus !== "payment_expired") {
-    return refundReferralCreditsForFailedPayment(booking.id, "payment_expired");
+  if (!intentId.startsWith("pi_")) return unresolved;
+  try {
+    const { cancelExpiredNativeIntent, nativePaymentIntentDisposition, retrievePaymentSheetIntent, validateNativePaymentIntent } = await import("./payment-service");
+    const intent = await retrievePaymentSheetIntent(intentId);
+    const [owner] = await db.select({ stripeCustomerId: users.stripeCustomerId }).from(users).where(eq(users.id, userId)).limit(1);
+    if (!owner) return unresolved;
+    const expected = { paymentIntentId: intentId, bookingId, amountCents: unresolved.status.amountCents,
+      currency: "usd", customerId: owner.stripeCustomerId ?? null };
+    if (!validateNativePaymentIntent(intent, expected).valid) return unresolved;
+    switch (nativePaymentIntentDisposition(intent)) {
+      case "paid": {
+        const paid = await markNativeBookingPaid(bookingId, intent.id);
+        return paid ? paymentReview(paid.booking) : unresolved;
+      }
+      case "closed":
+        return close("payment_cancelled");
+      case "unavailable":
+        return unresolved;
+      case "reusable":
+        if (!expired && !abandon) {
+          return paymentReview(booking, intent.status === "requires_action" ? "requires_action" : "retryable");
+        }
+        const cancelled = await cancelExpiredNativeIntent(intentId);
+        if (cancelled.status !== "canceled" || !validateNativePaymentIntent(cancelled, expected).valid) return unresolved;
+        return close(expired ? "payment_expired" : "payment_cancelled");
+    }
+  } catch {
+    // A cancellation race can mean that payment just succeeded. Reconcile
+    // on the next check without releasing capacity or creating a second intent.
+    console.warn("[Stripe] Payment needs another status check", { bookingId });
+    return unresolved;
   }
-  return booking;
+}
+
+export async function nativePaymentStatus(userId: number, bookingId: number) {
+  return (await reviewNativePayment(userId, bookingId)).booking;
 }
 
 export async function attachNativePaymentIntent(bookingId: number, idempotencyKey: string, paymentIntentId: string) {
@@ -453,6 +539,9 @@ export async function attachNativePaymentIntent(bookingId: number, idempotencyKe
     const [existing] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1).for("update");
     if (!existing) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
     assertBookingPaymentOpen(existing);
+    if (!existing.stripeSessionId && existing.paymentExpiresAt && Date.parse(existing.paymentExpiresAt) <= Date.now()) {
+      throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "The payment window expired. Please request a new quote.");
+    }
     if (existing.stripeSessionId && existing.stripeSessionId !== paymentIntentId) {
       throw new NativeContractError(409, "PAYMENT_STILL_VERIFYING", "An existing payment is still being verified.");
     }
@@ -473,7 +562,7 @@ export async function markNativeBookingPaid(bookingId: number, intentId: string,
     const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
     if (!booking) return undefined;
     assertBookingPaymentOpen(booking);
-    if (booking.slotReservationReleasedAt) {
+    if (!booking.isPaid && booking.slotReservationReleasedAt) {
       throw new NativeContractError(409, "SLOT_RESERVATION_RELEASED", "Payment cannot be confirmed after slot capacity was released.");
     }
     if (booking.quoteId && booking.stripeSessionId && booking.stripeSessionId !== intentId) {
@@ -502,8 +591,14 @@ export async function confirmZeroAmountBooking(bookingId: number) {
     const [existing] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).limit(1);
     if (!existing) return undefined;
     assertBookingPaymentOpen(existing);
-    if (existing.slotReservationReleasedAt) throw new NativeContractError(409, "SLOT_RESERVATION_RELEASED", "Payment cannot be confirmed after slot capacity was released.");
+    if (!existing.isPaid && existing.slotReservationReleasedAt) throw new NativeContractError(409, "SLOT_RESERVATION_RELEASED", "Payment cannot be confirmed after slot capacity was released.");
     if (existing.isPaid) return existing;
+    if (existing.amount !== 0 || !existing.quoteId || existing.stripeSessionId || existing.status !== "awaiting_payment") {
+      throw new NativeContractError(409, "PAYMENT_REQUIRED", "A zero balance is required for this confirmation.");
+    }
+    if (existing.paymentExpiresAt && Date.parse(existing.paymentExpiresAt) <= Date.now()) {
+      throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "The checkout window expired.");
+    }
     const [booking] = await tx.update(bookings).set({
       isPaid: true,
       paymentStatus: "paid",

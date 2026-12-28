@@ -20,8 +20,8 @@ const env: NodeJS.ProcessEnv = { ...process.env, APP_ENV: "staging", NODE_ENV: "
   STRIPE_SECRET_KEY: "sk_test_fixture", VITE_STRIPE_PUBLISHABLE_KEY: "pk_test_fixture", STRIPE_WEBHOOK_SECRET: "whsec_fixture",
   S3_ENDPOINT: "https://storage.invalid", S3_BUCKET: "dapr-staging-fixture", SEED_CATALOG_ON_START: "false",
   VERIFICATION_MEDIA_ENVIRONMENT: "staging", PUSH_NOTIFICATION_ENVIRONMENT: "development", OUTBOUND_DELIVERY_MODE: "disabled" };
-async function command(script: string, extra: NodeJS.ProcessEnv) {
-  const p = spawn(process.execPath, ["--import", "tsx", script], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
+async function command(script: string, extra: NodeJS.ProcessEnv, ...args: string[]) {
+  const p = spawn(process.execPath, ["--import", "tsx", script, ...args], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
   let logs=""; p.stdout!.on("data", c => logs+=c); p.stderr!.on("data", c => logs+=c);
   const [code] = await once(p,"exit"); return { code, logs };
 }
@@ -47,6 +47,30 @@ try {
     assert.equal((await fetch(base+"/health/ready")).status,503,"catalog requires explicit preparation");
     const seed=await command("scripts/seed-staging-catalog.ts",{CONFIRM_STAGING_CATALOG:"dapr_staging"});assert.equal(seed.code,0,seed.logs);
     assert.equal((await fetch(base+"/health/ready")).status,200);
+    // This is the disposable database created by this suite above.
+    const upgrade = "scripts/upgrade-garage-staging.ts";
+    const runUpgrade = () => command(upgrade, {}, "--apply-0014-0015");
+    assert.equal((await command(upgrade, {})).code, 1, "no implicit upgrade");
+    const catalog = async () => (await stage.query("SELECT * FROM services ORDER BY id")).rows;
+    const oldCatalog = await catalog();
+    await stage.query("ALTER TABLE booking_quotes DROP COLUMN scheduled_duration_minutes");
+    await stage.query("ALTER TABLE saved_addresses DROP COLUMN longitude");
+    await stage.query("ALTER TABLE vehicles ALTER COLUMN body_style TYPE integer USING NULL::integer");
+    assert.equal((await fetch(base + "/health/ready")).status, 503);
+    assert.equal((await runUpgrade()).code, 1, "reject incompatible existing columns");
+    const partial = await stage.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='saved_addresses' AND column_name='longitude'");
+    assert.equal(partial.rowCount, 0, "roll back the entire partial migration");
+    await stage.query("ALTER TABLE vehicles DROP COLUMN body_style");
+    const applied = await runUpgrade();
+    assert.equal(applied.code, 0, applied.logs);
+    const repeated = await runUpgrade();
+    assert.equal(repeated.code, 0, repeated.logs);
+    assert.match(repeated.logs, /already current/);
+    assert.deepEqual(await catalog(), oldCatalog);
+    assert.equal((await fetch(base + "/health/ready")).status, 200);
+    const markets = await (await fetch(base + "/api/customer/service-markets")).json();
+    assert.equal(markets.garageVersion, 4);
+    assert.equal(markets.garageBookingsEnabled, true);
     const auth=await fetch(base+"/api/user");assert.equal(auth.status,401);
     const origin=await fetch(base+"/api/user",{headers:{Origin:env.SITE_URL!}});assert.equal(origin.headers.get("access-control-allow-origin"),env.SITE_URL);
     const prodOrigin=await fetch(base+"/api/user",{headers:{Origin:"https://www.autodapper.com"}});assert.equal(prodOrigin.headers.get("access-control-allow-origin"),null);

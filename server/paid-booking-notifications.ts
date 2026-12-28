@@ -5,7 +5,7 @@ import { db } from "./db";
 import { sendPaidBookingEmail } from "./email-service";
 import { DatabasePushDeviceRepository, type PushEnvironment } from "./push-device-repository";
 import { PushService } from "./push-service";
-import { loadProviderEligibility } from "./provider-eligibility";
+import { dispatchProvider, routeOffer } from "./garage-routing";
 
 const STALE_PROCESSING_MS = 10 * 60 * 1000;
 const FAILURE_SUMMARY_MAX_LENGTH = 500;
@@ -31,15 +31,6 @@ function pushEnvironment(): PushEnvironment {
   const configured = process.env.PUSH_NOTIFICATION_ENVIRONMENT;
   if (configured === "production" || configured === "development") return configured;
   return process.env.NODE_ENV === "production" ? "production" : "development";
-}
-
-function distanceMiles(lat1: number, lon1: number, lat2: number, lon2: number) {
-  const radians = (degrees: number) => degrees * Math.PI / 180;
-  const dLat = radians(lat2 - lat1);
-  const dLon = radians(lon2 - lon1);
-  const a = Math.sin(dLat / 2) ** 2
-    + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 3958.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 export function isPaidBookingNotificationDispatchEnabled(): boolean {
@@ -159,18 +150,11 @@ async function fanOutAvailableJob(event: typeof notificationEvents.$inferSelect)
   if (!booking || !booking.isPaid || booking.status !== "confirmed" || booking.providerId) {
     return { messageId: "skipped:not-available" };
   }
-  const previous = new Set(Array.isArray(booking.previousProviders) ? booking.previousProviders as number[] : []);
-  const candidates = await db.select({ id: users.id, latitude: users.latitude, longitude: users.longitude })
-    .from(users).where(eq(users.isProvider, true));
+  const candidates = await db.select({ id: users.id })
+    .from(users).where(and(eq(users.isProvider, true),eq(users.currentStatus,"online")));
   let inserted = 0;
   for (const provider of candidates) {
-    if (previous.has(provider.id)) continue;
-    const eligibility = await loadProviderEligibility(provider.id);
-    if (!eligibility?.result.eligible) continue;
-    if (booking.serviceLatitude != null && booking.serviceLongitude != null) {
-      if (provider.latitude == null || provider.longitude == null) continue;
-      if (distanceMiles(provider.latitude, provider.longitude, booking.serviceLatitude, booking.serviceLongitude) > 15) continue;
-    }
+    if (!routeOffer(booking, await dispatchProvider(db, provider.id))) continue;
     const result = await db.insert(notificationEvents).values({
       eventType: "provider.job_available",
       bookingId: booking.id,
@@ -194,9 +178,7 @@ async function sendProviderPush(event: typeof notificationEvents.$inferSelect) {
   const [booking] = await db.select().from(bookings).where(eq(bookings.id, event.bookingId)).limit(1);
   if (!booking) return { messageId: "skipped:missing-booking" };
   if (event.notificationType === "provider_job_available") {
-    const previous = Array.isArray(booking.previousProviders) ? booking.previousProviders as number[] : [];
-    const eligibility = await loadProviderEligibility(event.providerId);
-    if (!eligibility?.result.eligible || !booking.isPaid || booking.status !== "confirmed" || booking.providerId || previous.includes(event.providerId)) {
+    if (!routeOffer(booking, await dispatchProvider(db, event.providerId))) {
       return { messageId: "skipped:no-longer-eligible" };
     }
   } else if (event.notificationType === "provider_job_assigned" && booking.providerId !== event.providerId) {

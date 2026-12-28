@@ -9,7 +9,7 @@ import { serveStatic, log } from "./static";
 import { storage } from "./storage";
 import { pool } from "./db";
 import { publicConfigFingerprint } from "./runtime-policy";
-import { createHash } from "node:crypto";
+import { garageColumnsReady, stagingBaselineDigest } from "./garage-schema";
 import { readFile } from "node:fs/promises";
 import { registerHealthRoutes } from "./health";
 import { serializeSafeLogJson } from "./log-redaction";
@@ -487,8 +487,10 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse && !path.startsWith("/api/payment-methods") && !path.startsWith("/api/rebooking/") && !path.endsWith("/payment-sheet")) {
+      const safePath = path.startsWith("/api/payment-methods/") ? "/api/payment-methods/[redacted]" : path;
+      let logLine = `${req.method} ${safePath} ${res.statusCode} in ${duration}ms`;
+      if (capturedJsonResponse && !path.startsWith("/api/payment-methods") && !path.startsWith("/api/rebooking/")
+          && !path.startsWith("/api/garage/") && !path.endsWith("/rating") && !path.endsWith("/payment-sheet")) {
         logLine += ` :: ${serializeSafeLogJson(capturedJsonResponse)}`;
       }
 
@@ -508,13 +510,17 @@ app.use((req, res, next) => {
     const manifest = JSON.parse(await readFile(new URL("./staging-build-manifest.json", import.meta.url), "utf8"));
     if (manifest.publicConfigSha256 !== publicConfigFingerprint()) throw new Error("Staging public runtime settings differ from the compiled frontend; rebuild with matching public settings");
   }
-  const expectedSchema = createHash("sha256").update((await Promise.all(
-    ["0000_staging_baseline.sql", "0001_runtime_invariants.sql"].map(name =>
-      readFile(new URL(`../staging/migrations/${name}`, import.meta.url), "utf8")))).join("\n")).digest("hex");
+  const expectedSchema = await stagingBaselineDigest();
   registerHealthRoutes(app, async () => {
     if (process.env.APP_ENV === "staging") {
-      const result = await pool.query<{ schema_sha256: string; catalog_ready: boolean; rebooking_ready: boolean }>("SELECT schema_sha256, EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='booking_quotes' AND column_name='rebooking' AND data_type='jsonb') AS rebooking_ready, (SELECT count(DISTINCT category)=3 FROM services WHERE category IN ('basic','standard','premium')) AS catalog_ready FROM staging_schema_manifest WHERE id=1");
-      return result.rows[0]?.schema_sha256 === expectedSchema && result.rows[0]?.catalog_ready === true && result.rows[0]?.rebooking_ready === true;
+      const result = await pool.query<{schema_sha256: string; catalog_ready: boolean; booking_ready: boolean}>(`
+        SELECT schema_sha256,
+          (${garageColumnsReady}) AS booking_ready,
+          (SELECT count(DISTINCT category) = 3 FROM services
+           WHERE category IN ('basic', 'standard', 'premium')) AS catalog_ready
+        FROM staging_schema_manifest WHERE id = 1`);
+      const row = result.rows[0];
+      return row?.schema_sha256 === expectedSchema && row.catalog_ready && row.booking_ready;
     }
     const query = { text: `SELECT to_regclass('public.users') IS NOT NULL
       AND to_regclass('public.bookings') IS NOT NULL

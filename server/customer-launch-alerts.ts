@@ -1,3 +1,4 @@
+import { garageCapabilities } from "./garage-release";
 import type { Express } from "express";
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -31,7 +32,7 @@ export function launchDeliveryFilter(markets: CustomerMarket[] = customerMarkets
 
 export function registerCustomerLaunchAlerts(app: Express, database: LaunchDB, getProfile: ProfileLookup) {
   app.get("/api/customer/service-markets", (_req, res) => {
-    res.set("Cache-Control", "no-store").json({ markets: customerMarkets });
+    res.set("Cache-Control", "no-store").json({ markets: customerMarkets, ...garageCapabilities() });
   });
 
   const path = "/api/customer/launch-alert/:zip";

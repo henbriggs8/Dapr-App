@@ -19,9 +19,9 @@ let applicationPool: { end(): Promise<void> } | undefined;
 async function main() {
   const { db, pool: importedApplicationPool } = await import("./db");
   applicationPool = importedApplicationPool;
-  const { bookings, savedAddresses, services, timeSlots, users, vehicles } = await import("@shared/schema");
+  const { bookings, providerApplications, providerApplicationSetup, savedAddresses, services, timeSlots, users, vehicles } = await import("@shared/schema");
   const { eq, inArray } = await import("drizzle-orm");
-  const { confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, refundReferralCreditsForFailedPayment } = await import("./native-payment-contract");
+  const { attachNativePaymentIntent, markNativeBookingPaid, confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, refundReferralCreditsForFailedPayment } = await import("./native-payment-contract");
   const { getAsapAvailability } = await import("./asap-availability");
   const { publishTimeSlotCapacity, unpublishTimeSlotCapacity } = await import("./time-slot-capacity");
   const { storage } = await import("./storage");
@@ -52,8 +52,25 @@ async function main() {
       isProvider: true,
       isAdmin: false,
       currentStatus: "online",
+      lastHeartbeatAt: new Date(),
     }).returning();
     createdUserIds.push(onlineProvider.id);
+    const now = new Date().toISOString();
+    const [application] = await db.insert(providerApplications).values({
+      userId: onlineProvider.id, applicationStatus: "active_provider", availableWeekdays: true, availableWeekends: true,
+      createdAt: now, updatedAt: now,
+    }).returning();
+    await db.insert(providerApplicationSetup).values({
+      userId: onlineProvider.id, applicationId: application.id, serviceAreaRegion: "Gilbert", serviceAreaZipCodes: ["85234"],
+      maxTravelRadius: 15, serviceAreaConfirmedAt: now, createdAt: now, updatedAt: now,
+    });
+    const outOfRange = await getAsapAvailability(first.user.id, {
+      addressId: first.address.id, serviceId: service.id, vehicleId: first.vehicle.id,
+    });
+    assert.equal(outOfRange.onlineProviderCount, 0);
+    assert.equal(outOfRange.available, true);
+    await db.update(providerApplicationSetup).set({serviceAreaZipCodes: ["85296"]})
+      .where(eq(providerApplicationSetup.userId, onlineProvider.id));
     const [contendedSlot] = await db.insert(timeSlots).values({ date: "2099-01-01", startTime: "10:00", endTime: "11:00", isAvailable: true, maxBookings: 1, currentBookings: 0, isPublished: true }).returning();
     const [paidSlot] = await db.insert(timeSlots).values({ date: "2099-01-01", startTime: "11:00", endTime: "12:00", isAvailable: true, maxBookings: 1, currentBookings: 0, isPublished: true }).returning();
     createdSlotIds.push(contendedSlot.id, paidSlot.id);
@@ -83,6 +100,13 @@ async function main() {
     });
     assert.equal(liveAvailability.available, true, "an online provider remains eligible while working an active job");
     assert.equal(liveAvailability.onlineProviderCount, 1);
+    await db.update(users).set({ lastHeartbeatAt: new Date(0) }).where(eq(users.id, onlineProvider.id));
+    const expired = await getAsapAvailability(first.user.id, {
+      addressId: first.address.id, serviceId: service.id, vehicleId: first.vehicle.id,
+    });
+    assert.equal(expired.available, true);
+    assert.equal(expired.onlineProviderCount, 0, "a stale online flag does not imply live supply");
+    await db.update(users).set({ lastHeartbeatAt: new Date() }).where(eq(users.id, onlineProvider.id));
 
     const asapQuote = await createNativeQuote(first.user.id, `${runId}:quote:asap`, {
       serviceId: service.id,
@@ -98,7 +122,9 @@ async function main() {
     createdBookingIds.push(asapBooking.id);
     assert.equal(asapBooking.timeSlotId, null, "ASAP bookings do not require a time slot");
     assert.equal(asapBooking.slotReservedAt, null, "ASAP bookings do not reserve scheduled capacity");
-    await confirmZeroAmountBooking(asapBooking.id);
+    await assert.rejects(confirmZeroAmountBooking(asapBooking.id), {code: "PAYMENT_REQUIRED"});
+    await attachNativePaymentIntent(asapBooking.id, runId + ":asap", "pi_fixture_asap");
+    await markNativeBookingPaid(asapBooking.id, "pi_fixture_asap");
 
     await db.update(users).set({ currentStatus: "offline" }).where(eq(users.id, onlineProvider.id));
     const noProviderAvailability = await getAsapAvailability(second.user.id, {
@@ -219,7 +245,8 @@ async function main() {
     const paidQuote = await quote(paidCustomer, paidSlot.id, "11:00", "paid");
     const paidBooking = await createBookingFromQuote(paidCustomer.user.id, paidQuote.id, `${runId}:booking:paid`);
     createdBookingIds.push(paidBooking.id);
-    await confirmZeroAmountBooking(paidBooking.id);
+    await attachNativePaymentIntent(paidBooking.id, runId + ":scheduled", "pi_fixture_scheduled");
+    await markNativeBookingPaid(paidBooking.id, "pi_fixture_scheduled");
     await refundReferralCreditsForFailedPayment(paidBooking.id, "payment_cancelled");
     const [slotAfterPaidEvent] = await db.select().from(timeSlots).where(eq(timeSlots.id, paidSlot.id));
     assert.equal(slotAfterPaidEvent.currentBookings, 1, "paid bookings keep capacity");
@@ -240,6 +267,8 @@ async function main() {
     if (createdUserIds.length) {
       await db.delete(savedAddresses).where(inArray(savedAddresses.userId, createdUserIds));
       await db.delete(vehicles).where(inArray(vehicles.userId, createdUserIds));
+      await db.delete(providerApplicationSetup).where(inArray(providerApplicationSetup.userId, createdUserIds));
+      await db.delete(providerApplications).where(inArray(providerApplications.userId, createdUserIds));
       await db.delete(users).where(inArray(users.id, createdUserIds));
     }
     if (serviceId) await db.delete(services).where(eq(services.id, serviceId));

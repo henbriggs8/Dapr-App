@@ -83,3 +83,10 @@ export function publicConfigFingerprint(env: NodeJS.ProcessEnv = process.env): s
   const keys = ["VITE_API_BASE_URL", "VITE_CLERK_PUBLISHABLE_KEY", "VITE_STRIPE_PUBLISHABLE_KEY", "VITE_CLERK_ACCOUNT_PORTAL_URL"];
   return createHash("sha256").update(JSON.stringify(keys.map(key => env[key] || ""))).digest("hex");
 }
+
+/** Only the isolated staging app obtains its Stripe publishable key at runtime. */
+export function stagingStripePublishableKey(env: NodeJS.ProcessEnv = process.env): string | null {
+  const key = env.VITE_STRIPE_PUBLISHABLE_KEY;
+  return env.APP_ENV === "staging" && env.STRIPE_SECRET_KEY?.startsWith("sk_test_")
+    && key?.startsWith("pk_test_") && !/placeholder|replace_with/i.test(key) ? key : null;
+}

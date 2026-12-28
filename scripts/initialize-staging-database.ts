@@ -19,6 +19,8 @@ try {
   if (result.rows[0].name !== "dapr_staging" || result.rows[0].tables !== 0) throw new Error("Refusing a nonempty or incorrectly named staging database");
   for (const migration of sql) await client.query(migration);
   await client.query(await readFile(new URL("../migrations/0013_rebooking_quotes.sql", import.meta.url), "utf8"));
+  await client.query(await readFile(new URL("../migrations/0014_scheduled_duration.sql", import.meta.url), "utf8"));
+  await client.query(await readFile(new URL("../migrations/0015_garage_records.sql", import.meta.url), "utf8"));
   const digest = createHash("sha256").update(sql.join("\n")).digest("hex");
   await client.query("INSERT INTO staging_schema_manifest (id, schema_sha256) VALUES (1, $1)", [digest]);
   await client.query("COMMIT");

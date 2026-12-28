@@ -48,7 +48,7 @@ async function harness(t: TestContext) {
     },
     createUser: async input => {
       if (Array.from(users.values()).some(user => user.username === input.username)) {
-        throw Object.assign(new Error("Duplicate username"), { code: "23505" });
+        throw Object.assign(new Error("Duplicate username"), { code: "23505", constraint: "users_username_unique" });
       }
       calls.created.push(input);
       const user = { ...fixture(10, input.username), ...input } as User;

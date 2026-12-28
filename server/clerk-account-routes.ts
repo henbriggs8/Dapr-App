@@ -1,3 +1,4 @@
+import { violatesUniqueConstraint } from "./postgres-errors";
 import { randomBytes } from "node:crypto";
 import type { Express } from "express";
 import type { InsertUser, User } from "@shared/schema";
@@ -59,7 +60,7 @@ export function registerClerkAccountRoutes(app: Express, deps: ClerkAccountDepen
           user = await deps.createUser(input);
         } catch (error) {
           // Concurrent first syncs may race the unique username constraint.
-          if ((error as { code?: string })?.code !== "23505") throw error;
+          if (!violatesUniqueConstraint(error, "users_username_unique")) throw error;
           user = await deps.getUserByUsername(username);
           if (!user) throw error;
         }

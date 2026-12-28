@@ -6,7 +6,7 @@ test("ASAP is available when at least one eligible provider is online", () => {
   assert.deepEqual(liveProviderAvailability(1), {
     available: true,
     mode: "asap",
-    etaText: "About 15–30 minutes",
+    etaText: "Dapr Pros are online. We’ll confirm arrival after matching.",
     reason: null,
     onlineProviderCount: 1,
   });

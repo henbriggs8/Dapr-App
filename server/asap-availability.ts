@@ -1,9 +1,10 @@
 import { requireServiceAddress } from "./customer-service-area";
 import { requireBookableService } from "./service-catalog";
-import { and, asc, eq } from "drizzle-orm";
+import { coveringProviderIDs } from "./provider-coverage";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ADD_ONS_BY_ID } from "@shared/add-ons";
-import { savedAddresses, services, users, vehicles } from "@shared/schema";
+import { providerApplicationSetup, savedAddresses, services, users, vehicles } from "@shared/schema";
 import { NativeContractError } from "./native-contract-error";
 
 export const asapAvailabilityRequestSchema = z.object({
@@ -18,7 +19,7 @@ export function liveProviderAvailability(onlineProviderCount: number) {
     return {
       available: true as const,
       mode: "asap" as const,
-      etaText: "About 15–30 minutes",
+      etaText: "Dapr Pros are online. We’ll confirm arrival after matching.",
       reason: null,
       onlineProviderCount,
     };
@@ -34,21 +35,36 @@ export function liveProviderAvailability(onlineProviderCount: number) {
   };
 }
 
-export async function getEligibleOnlineProviderCount(database?: any): Promise<number> {
-  const executor = database ?? (await import("./db")).db;
-  const providers = await executor.select({ id: users.id }).from(users).where(and(
-    eq(users.isProvider, true),
+async function getEligibleOnlineProviderCount(
+  executor: typeof import("./db").db, zip: string, userId: number,
+  address: {latitude: number | null; longitude: number | null},
+): Promise<number> {
+  const { providerPresenceTtlMs } = await import("./provider-eligibility");
+  const { travelRange } = await import("./garage-routing");
+  const today = sql`(statement_timestamp() at time zone 'America/Phoenix')::date`;
+  const providers = await executor.select({
+    latitude: users.latitude, longitude: users.longitude, lastLocationUpdate: users.lastLocationUpdate,
+    radius: providerApplicationSetup.maxTravelRadius,
+  }).from(users).innerJoin(providerApplicationSetup, eq(providerApplicationSetup.userId, users.id)).where(and(
+    ne(users.id, userId),
+    sql`${users.id} in ${coveringProviderIDs(zip, today)}`,
     eq(users.currentStatus, "online"),
+    sql`${users.lastHeartbeatAt} BETWEEN statement_timestamp() - (${providerPresenceTtlMs()} * interval '1 millisecond')
+      AND statement_timestamp() + interval '5 seconds'`,
   ));
   // Intentionally do not exclude providers with active assignments. MVP providers
   // may accept multiple paid jobs and build a queue.
-  return providers.length;
+  const pin = { serviceLatitude: address.latitude, serviceLongitude: address.longitude };
+  const now = new Date();
+  return providers.filter(provider => travelRange(pin, provider, now) !== null).length;
 }
 
 export async function getAsapAvailability(userId: number, raw: unknown) {
   const { db } = await import("./db");
   const input = asapAvailabilityRequestSchema.parse(raw);
-  const [address] = await db.select({ id: savedAddresses.id, address: savedAddresses.address }).from(savedAddresses).where(and(
+  const [address] = await db.select({
+    address: savedAddresses.address, latitude: savedAddresses.latitude, longitude: savedAddresses.longitude,
+  }).from(savedAddresses).where(and(
     eq(savedAddresses.id, input.addressId),
     eq(savedAddresses.userId, userId),
   )).limit(1);
@@ -64,6 +80,6 @@ export async function getAsapAvailability(userId: number, raw: unknown) {
   const invalidAddOnIds = Array.from(new Set(input.addOnIds)).filter(id => !ADD_ONS_BY_ID[id]);
   if (invalidAddOnIds.length) throw new NativeContractError(400, "INVALID_ADD_ON", `Unknown add-on IDs: ${invalidAddOnIds.join(", ")}`);
 
-  requireServiceAddress(address.address);
-  return liveProviderAvailability(await getEligibleOnlineProviderCount(db));
+  const zip = requireServiceAddress(address.address);
+  return liveProviderAvailability(await getEligibleOnlineProviderCount(db, zip, userId, address));
 }

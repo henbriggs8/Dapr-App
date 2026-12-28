@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertStagingConfiguration, postgresPoolConfig } from "./runtime-policy";
+import { assertStagingConfiguration, postgresPoolConfig, stagingStripePublishableKey } from "./runtime-policy";
 
 function staging(): NodeJS.ProcessEnv {
   return { APP_ENV: "staging", SESSION_STORE: "postgres", DATABASE_URL: "postgresql://fixture:fixture@postgres.railway.internal/dapr_staging",
@@ -43,4 +43,14 @@ test("Railway startup binds the intended staging environment and rejects unfille
   assert.throws(() => assertStagingConfiguration({ ...railway, RAILWAY_ENVIRONMENT_NAME: "production" }));
   assert.throws(() => assertStagingConfiguration({ ...railway, STAGING_RAILWAY_ENVIRONMENT_ID: "wrong" }));
   assert.throws(() => assertStagingConfiguration({ ...railway, S3_ACCESS_KEY_ID: "REPLACE_WITH_KEY" }));
+});
+
+test("both native checkout paths can receive only a staging test publishable key", () => {
+  const keys = { APP_ENV: "staging", STRIPE_SECRET_KEY: "sk_test_synthetic", VITE_STRIPE_PUBLISHABLE_KEY: "pk_test_synthetic" };
+  assert.equal(stagingStripePublishableKey(keys), keys.VITE_STRIPE_PUBLISHABLE_KEY);
+  for (const change of [{APP_ENV:"production"}, {STRIPE_SECRET_KEY:"sk_live_synthetic"},
+    {VITE_STRIPE_PUBLISHABLE_KEY:"pk_live_synthetic"}, {VITE_STRIPE_PUBLISHABLE_KEY:"pk_test_replace_with"},
+    {STRIPE_SECRET_KEY:""}, {VITE_STRIPE_PUBLISHABLE_KEY:""}]) {
+    assert.equal(stagingStripePublishableKey({...keys, ...change}), null);
+  }
 });

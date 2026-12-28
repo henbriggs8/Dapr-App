@@ -6,8 +6,8 @@ import { bookingQuotes, bookings, notificationEvents, providerApplications, prov
   services, timeSlots, users, vehicles } from "@shared/schema";
 import { db, pool } from "./db";
 import { storage } from "./storage";
-import { attachNativePaymentIntent, createNativeQuote, createBookingFromQuote, markNativeBookingPaid, reconcileExpiredRebooks } from "./native-payment-contract";
-import { getRebookingOptions } from "./rebooking";
+import { attachNativePaymentIntent, createNativeQuote, createBookingFromQuote, markNativeBookingPaid, reconcileExpiredNativeCheckouts } from "./native-payment-contract";
+import { claimRebookPaymentFailure, getRebookingOptions } from "./rebooking";
 
 requireLocalIntegrationDatabase();
 const now = new Date().toISOString();
@@ -27,7 +27,7 @@ try {
   }))).returning();
   const [first, , late] = windows;
   const selection = {sourceBookingId:source.id,vehicleId:car.id,serviceId:wash.id,addressId:address.id,addOnIds:[]};
-  const context = { sourceBookingId:source.id,addressId:address.id,source:"home" as const };
+  const context = { sourceBookingId:source.id,addressId:address.id,source:"home" as const, attemptId:randomUUID(), startedAtMs:Date.now() };
   const options = () => getRebookingOptions(owner.id,selection);
   const quote = (slot = first,key = randomUUID()) => createNativeQuote(owner.id,key,{
     serviceId:wash.id,vehicleId:car.id,fulfillmentMode:"scheduled",timeSlotId:slot.id,date:slot.date,time:slot.startTime,
@@ -44,10 +44,20 @@ try {
   assert.deepEqual((await options()).slots,[]);
   await db.update(savedAddresses).set({address:address.address}).where(eq(savedAddresses.id,address.id));
 
+  const [alternateAddress] = await db.insert(savedAddresses).values({userId: owner.id, label: "work", address: "82 Test Drive, Gilbert, AZ 85234"}).returning();
+  const alternate = {...selection, addressId: alternateAddress.id, selectedSlotId: late.id};
+  assert.ok((await getRebookingOptions(owner.id, alternate)).slots.some(s => s.id === late.id));
+  await db.update(savedAddresses).set({address:"82 Test Drive, Gilbert, AZ 85297"}).where(eq(savedAddresses.id, alternateAddress.id));
+  assert.deepEqual((await getRebookingOptions(owner.id, alternate)).slots, []);
   const replayKey = randomUUID();
   const [a,b] = await Promise.all([quote(first,replayKey),quote(first,replayKey)]);
   assert.equal(a.id,b.id);
   assert.equal(a.totalAmountCents,wash.price * 100);
+  assert.equal(await claimRebookPaymentFailure(other.id, a.id), undefined);
+  assert.equal(await claimRebookPaymentFailure(owner.id, a.id, randomUUID()), undefined);
+  const failures = await Promise.all([claimRebookPaymentFailure(owner.id, a.id), claimRebookPaymentFailure(owner.id, a.id, context.attemptId)]);
+  assert.equal(failures.filter(Boolean).length, 1);
+  assert.deepEqual(Object.keys(failures.find(Boolean)!).sort(), ["attempt","elapsedMs","event","source"]);
   const bookingKey = randomUUID();
   const [one,two] = await Promise.all([createBookingFromQuote(owner.id,a.id,bookingKey),createBookingFromQuote(owner.id,a.id,bookingKey)]);
   assert.equal(one.id,two.id);
@@ -56,7 +66,7 @@ try {
   assert.deepEqual((await options()).slots.map(s=>s.id),[late.id],"overlapping inventory is held across windows");
   assert.equal((await db.select().from(timeSlots).where(eq(timeSlots.id,first.id)))[0].currentBookings,1);
   await db.update(bookings).set({paymentExpiresAt:"2000-01-01T00:00:00Z"}).where(eq(bookings.id,one.id));
-  await reconcileExpiredRebooks();
+  await reconcileExpiredNativeCheckouts();
   assert.equal((await db.select().from(timeSlots).where(eq(timeSlots.id,first.id)))[0].currentBookings,0);
 
   const fresh = await quote(late);

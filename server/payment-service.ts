@@ -40,6 +40,15 @@ export async function createNativePaymentSheetIntent(input: {
   return { paymentIntentId: intent.id, clientSecret: intent.client_secret, amountCents: intent.amount };
 }
 
+export async function nativeCustomerSheetAccess(customerId: string | undefined, requested: boolean) {
+  if (!requested || !customerId) return {};
+  const session = await stripe.customerSessions.create({
+    customer: customerId,
+    components: { mobile_payment_element: { enabled: true, features: { payment_method_save: "enabled" } } },
+  });
+  return { customerId, customerSessionClientSecret: session.client_secret };
+}
+
 export async function cancelExpiredNativeIntent(intentId: string) {
   return stripe.paymentIntents.cancel(intentId, {}, { idempotencyKey: `native:expire:${intentId}` });
 }
@@ -355,13 +364,14 @@ export { getPaymentDetails as getPaymentIntentDetails };
 export async function createStripeCustomer(
   email?: string,
   phone?: string,
-  name?: string
+  name?: string,
+  idempotencyKey?: string,
 ): Promise<string> {
   const customer = await stripe.customers.create({
     ...(email ? { email } : {}),
     ...(phone ? { phone } : {}),
     ...(name ? { name } : {}),
-  });
+  }, idempotencyKey ? { idempotencyKey } : undefined);
   return customer.id;
 }
 

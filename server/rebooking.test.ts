@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import { db } from "./db";
-import { createBookingFromQuote, createNativeQuote } from "./native-payment-contract";
+import { cancelBooking } from "./booking-cancellation";
+import { confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, reviewNativePayment } from "./native-payment-contract";
 import { NativeContractError } from "./native-contract-error";
-import { eligibleRebookSource, rebookingEventSchema, serviceZip } from "./rebooking";
+import { eligibleRebookSource, getScheduledAvailability, rebookingEventSchema, serviceZip } from "./rebooking";
 import { bookingQuotes, bookings, referrals, savedAddresses, services, timeSlots, users, vehicles } from "@shared/schema";
 
 const customer = 8;
@@ -20,17 +21,18 @@ const rejected = (code: string) => (error: unknown) => error instanceof NativeCo
 // Model the database results at the contract boundary. SQL predicates and
 // cross-session locks are exercised separately by the PostgreSQL integration suite.
 function fixture(t: TestContext) {
-  const state = { service: {...service}, address: {...address}, source: {...source}, slot: {...slot}, supply: true,
-    vehicle: true, quote: undefined as any, booking: undefined as any, scans: 0, reservations: 0 };
+  const state = { service: {...service}, paint: "Blue", address: {...address, latitude: 33.34, longitude: -111.75}, source: {...source}, slot: {...slot}, supply: true,
+    vehicle: true, quote: undefined as any, booking: undefined as any, scans: 0, reservations: 0, pendingId: 0 };
   const lookup = (table: unknown, fields: any, windows = false) => {
     if (table === bookingQuotes) return state.quote ? [state.quote] : [];
-    if (table === vehicles) return state.vehicle ? [{id:5,userId:customer}] : [];
+    if (table === vehicles) return state.vehicle ? [{id:5,userId:customer,year:2025,make:"Honda",model:"Accord",color:state.paint}] : [];
     if (table === services) return [state.service];
     if (table === savedAddresses) return [state.address];
     if (table === timeSlots) return !windows || state.supply ? [state.slot] : [];
     if (table === users) return [{credit:0}];
     if (table === referrals) return [];
     if (table === bookings) {
+      if (fields?.pendingId) return state.pendingId ? [{pendingId:state.pendingId}] : [];
       if (fields?.status || fields?.id && !state.quote) return [state.source];
       return state.booking ? [state.booking] : [];
     }
@@ -71,7 +73,7 @@ test("outside addresses stop standard and repeat purchases before reserving capa
   await assert.rejects(createNativeQuote(customer, randomUUID(), input, context), rejected("OUTSIDE_SERVICE_AREA"));
   state.address.address = address.address;
   const quote = await createNativeQuote(customer, randomUUID(), input);
-  state.quote.serviceLocation = outside;
+  state.quote = {...quote, serviceLocation: outside};
   await assert.rejects(createBookingFromQuote(customer, quote.id, randomUUID()), rejected("OUTSIDE_SERVICE_AREA"));
   assert.equal(state.reservations, 0);
   assert.equal(state.booking, undefined);
@@ -97,6 +99,28 @@ test("analytics accepts only the defined event fields, sources and duration", ()
     assert.equal(rebookingEventSchema.safeParse({...event,...extra}).success,false);
 });
 
+test("Garage quotes use the saved pin and keep the original car on the receipt", async t => {
+  const state = fixture(t);
+  const quote = await createNativeQuote(customer, randomUUID(), {
+    ...input, savedAddressId: state.address.id, serviceLatitude: 30, serviceLongitude: -110,
+  });
+  assert.equal(quote.serviceLatitude, state.address.latitude);
+  assert.equal(quote.serviceLongitude, state.address.longitude);
+  const booking = await createBookingFromQuote(customer, quote.id, randomUUID());
+  assert.equal(booking.vehicleSummary, "2025 Honda Accord Blue");
+  assert.equal(booking.serviceLocation, state.address.address);
+  assert.equal(booking.serviceLongitude, state.address.longitude);
+});
+
+test("Garage permits legacy saved addresses with no point", async t => {
+  const state = fixture(t);
+  Object.assign(state.address, {latitude: null, longitude: null});
+  const quote = await createNativeQuote(customer, randomUUID(), input, context);
+  const booking = await createBookingFromQuote(customer, quote.id, randomUUID());
+  assert.equal(booking.serviceLatitude, null);
+  assert.equal(booking.serviceLongitude, null);
+});
+
 test("current pricing, same quote replay, explicit reservation and repeat confirmation", async t => {
   const state = fixture(t);
   const key = randomUUID();
@@ -113,7 +137,7 @@ test("current pricing, same quote replay, explicit reservation and repeat confir
   assert.equal(replay.id,booking.id); assert.equal(state.reservations,1);
 });
 
-for (const failure of ["price","slot","window","address","vehicle","refund","retired"] as const) {
+for (const failure of ["price","slot","window","address","pin","paint","vehicle","refund","retired"] as const) {
   test(`confirmation rechecks ${failure} before creating a booking or touching capacity`, async t => {
     const state = fixture(t);
     const quote = await createNativeQuote(customer,randomUUID(),input,context);
@@ -122,51 +146,231 @@ for (const failure of ["price","slot","window","address","vehicle","refund","ret
       case "slot": state.supply = false; break;
       case "window": state.slot.endTime = "11:30"; break;
       case "address": state.address.address = "1 Other Dr, Gilbert, AZ 85234"; break;
+      case "pin": state.address.latitude += 0.01; break;
+      case "paint": state.paint = "Red"; break;
       case "vehicle": state.vehicle = false; break;
       case "refund": state.source.paymentStatus = "refunded"; break;
       case "retired": state.service.category = "premium"; break;
     }
     const code = {price:"QUOTE_STALE",slot:"TIME_SLOT_UNAVAILABLE",window:"TIME_SLOT_UNAVAILABLE",address:"ADDRESS_CHANGED",
-      vehicle:"VEHICLE_UNAVAILABLE",refund:"REBOOK_SOURCE_UNAVAILABLE",retired:"SERVICE_NOT_BOOKABLE"}[failure];
+      pin:"ADDRESS_CHANGED",paint:"QUOTE_STALE",vehicle:"VEHICLE_UNAVAILABLE",refund:"REBOOK_SOURCE_UNAVAILABLE",retired:"SERVICE_NOT_BOOKABLE"}[failure];
     await assert.rejects(createBookingFromQuote(customer,quote.id,randomUUID()), rejected(code));
     assert.equal(state.reservations,0); assert.equal(state.booking,undefined);
   });
 }
 
-for (const [status, expected] of [
-  ["processing","hold"], ["requires_capture","hold"], ["requires_payment_method","cancel"], ["requires_action","cancel"],
-  ["succeeded","settle"], ["canceled","release"], ["network_error","hold"], ["wrong_amount","hold"],
+// Only Stripe's test double is exercised. Count each release, credit reversal
+// and paid notification independently so retries cannot appear to be harmless.
+function paymentFixture(t: TestContext) {
+  const record = {
+    id:51, userId:8, quoteId:"fixture", stripeSessionId:"pi_test" as string | null, amount:3900, isPaid:false,
+    status:"awaiting_payment", paymentStatus:"payment_pending", paymentExpiresAt:"2099-01-01T00:00:00Z",
+    slotReservedAt:"2019-01-01T00:00:00Z", slotReservationReleasedAt:null, timeSlotId:7, referralCreditAppliedCents:500,
+  };
+  const counts = { cancels:0, releases:0, credits:0, outbox:0 };
+  const policy = { insideCutoff: false };
+  const read = () => ({from: (table:unknown) => ({where: () => ({
+    limit: async () => table === users ? [{stripeCustomerId:"cus_test"}] : [{...record}],
+    for: async () => [{...record}],
+    then: (resolve: Function) => {
+      assert.equal(table,timeSlots);
+      resolve(policy.insideCutoff ? [{id:record.timeSlotId}] : []);
+    },
+  })})});
+  t.mock.method(db,"select",read as any);
+  const tx = {
+    execute:async () => {}, select:read,
+    update:(table:unknown) => ({set:(values:any) => ({where:() => {
+      if (table === timeSlots) { counts.releases++; return Promise.resolve(); }
+      if (table === users) { counts.credits++; return Promise.resolve(); }
+      if (table === referrals) return Promise.resolve();
+      assert.equal(table,bookings);
+      return {returning:async () => [Object.assign(record,values)]};
+    }})}),
+    insert:() => ({values:() => ({onConflictDoNothing:async () => {counts.outbox++;}})}),
+  };
+  const fixture = { record, counts, policy, beforeLock: () => {} };
+  t.mock.method(db,"transaction",(async (run:Function) => { fixture.beforeLock(); return run(tx); }) as any);
+  return fixture;
+}
+
+for (const [status, open, end] of [
+  ["processing","still_verifying","hold"], ["requires_capture","still_verifying","hold"],
+  ["requires_payment_method","retryable","cancel"], ["requires_action","requires_action","cancel"],
+  ["requires_confirmation","retryable","cancel"], ["succeeded","confirmed","settle"],
+  ["canceled","closed","release"], ["network_error","still_verifying","hold"],
+  ["wrong_amount","still_verifying","hold"], ["wrong_customer","still_verifying","hold"],
+  ["cancel_race","retryable","hold"], ["wrong_cancel","retryable","hold"],
 ] as const) {
-  test(`an expired reservation with Stripe state ${status} must ${expected}`, async t => {
-    const { default: Stripe } = await import("stripe");
-    const { nativePaymentStatus } = await import("./native-payment-contract");
-    const record = {id:51,userId:8,quoteId:"fixture",stripeSessionId:"pi_test",amount:3900,isPaid:false,
-      status:"awaiting_payment",paymentStatus:"payment_pending",paymentExpiresAt:"2020-01-01T00:00:00Z",
-      slotReservedAt:"2019-01-01T00:00:00Z",slotReservationReleasedAt:null,timeSlotId:7,referralCreditAppliedCents:0};
-    let cancels = 0, releases = 0, outboxWrites = 0;
-    const read = () => ({from: (table:unknown) => ({where: () => ({limit: async () => table === users ? [{stripeCustomerId:"cus_test"}] : [record]})})});
-    t.mock.method(db,"select",read as any);
-    t.mock.method(Stripe.resources.PaymentIntents.prototype,"retrieve",(async () => {
-      if (status === "network_error") throw new Error("synthetic offline response");
-      return {id:"pi_test",amount:status === "wrong_amount" ? 4200 : 3900,currency:"usd",customer:"cus_test",
-        metadata:{bookingId:"51",contract:"native_payment_sheet_v1"},status:status === "wrong_amount" ? "succeeded" : status,
-        client_secret:"synthetic-secret"};
-    }) as any);
-    t.mock.method(Stripe.resources.PaymentIntents.prototype,"cancel",(async () => { cancels++; return {status:"canceled"}; }) as any);
-    t.mock.method(db,"transaction",(async (run:Function) => run({
-      execute:async () => {}, select:read,
-      update:(table:unknown) => ({set:(values:any) => ({where:() => {
-        if (table === timeSlots) { releases++; return Promise.resolve(); }
-        if (table === referrals) return Promise.resolve();
-        assert.equal(table,bookings);
-        return {returning:async () => [Object.assign(record,values)]};
-      }})}),
-      insert:() => ({values:() => ({onConflictDoNothing:async () => {outboxWrites++;}})}),
-    })) as any);
-    const result = await nativePaymentStatus(8,51);
-    assert.equal(cancels,expected === "cancel" ? 1 : 0);
-    assert.equal(releases,["release","cancel"].includes(expected) ? 1 : 0);
-    assert.equal(result?.isPaid,expected === "settle");
-    assert.equal(outboxWrites,expected === "settle" ? 1 : 0);
+  for (const mode of ["open", "abandon", "expired"] as const) {
+    test(`Garage ${mode} with Stripe state ${status} protects the original booking`, async t => {
+      const { default: Stripe } = await import("stripe");
+      const {record, counts} = paymentFixture(t);
+      if (mode === "expired") record.paymentExpiresAt = "2020-01-01T00:00:00Z";
+      const intent = {id:"pi_test", amount:3900, currency:"usd", customer:"cus_test",
+        metadata:{bookingId:"51",contract:"native_payment_sheet_v1"},client_secret:"synthetic-secret"};
+      t.mock.method(Stripe.resources.PaymentIntents.prototype,"retrieve",(async () => {
+        if (status === "network_error") throw new Error("synthetic offline response");
+        if (status === "wrong_amount") return {...intent,amount:4200,status:"succeeded"};
+        if (status === "wrong_customer") return {...intent,customer:"cus_other",status:"requires_payment_method"};
+        return {...intent,status:status === "cancel_race" || status === "wrong_cancel" ? "requires_payment_method" : status};
+      }) as any);
+      t.mock.method(Stripe.resources.PaymentIntents.prototype,"cancel",(async () => {
+        counts.cancels++;
+        if (status === "cancel_race") throw new Error("synthetic payment just succeeded");
+        return {...intent,id:status === "wrong_cancel" ? "pi_other" : "pi_test",status:"canceled"};
+      }) as any);
+      const check = () => reviewNativePayment(8,51,mode === "abandon");
+      const result = await check();
+      const release = end === "release" || end === "cancel" && mode !== "open";
+      const expected = mode === "open" ? open : release ? "closed" : end === "settle" ? "confirmed" : "still_verifying";
+      assert.equal(result.status.reconciliationStatus,expected);
+      assert.equal(result.status.isPaid,end === "settle");
+      assert.equal(result.status.amountCents,3900);
+      assert.equal(Object.hasOwn(result.status,"clientSecret"),false);
+      if (release || end === "settle") assert.equal((await check()).status.reconciliationStatus,expected);
+      assert.deepEqual(counts,{
+        cancels:Number(mode !== "open" && (open === "retryable" || open === "requires_action")),
+        releases:Number(release), credits:Number(release), outbox:Number(end === "settle"),
+      });
+    });
+  }
+}
+
+test("Garage paid cancellation enforces ownership and cutoff, then releases once without changing the charge", async t => {
+  const {record,counts,policy} = paymentFixture(t);
+  Object.assign(record,{isPaid:true,status:"confirmed",paymentStatus:"completed",providerId:27,providerEarnings:2535});
+  await assert.rejects(cancelBooking(51,{customerId:9}),rejected("BOOKING_ACCESS_DENIED"));
+  policy.insideCutoff = true;
+  await assert.rejects(cancelBooking(51,{customerId:8}),rejected("CANCELLATION_CUTOFF"));
+  policy.insideCutoff = false;
+  record.status = "on_the_way";
+  await assert.rejects(cancelBooking(51,{customerId:8}),rejected("BOOKING_NOT_CANCELLABLE"));
+  assert.equal(counts.releases,0);
+  record.status = "confirmed";
+  const first = await cancelBooking(51,{customerId:8});
+  assert.equal(first.newlyCancelled,true);
+  const second = await cancelBooking(51,{customerId:8});
+  assert.equal(second.newlyCancelled,false);
+  assert.equal(second.booking.status,"cancelled");
+  assert.equal(second.booking.isPaid,true);
+  assert.equal(second.booking.paymentStatus,"completed");
+  assert.equal(second.booking.amount,3900);
+  assert.equal(second.booking.stripeSessionId,"pi_test");
+  assert.equal(second.booking.providerEarnings,2535);
+  assert.deepEqual(counts,{cancels:0,releases:1,credits:0,outbox:1});
+});
+
+test("Garage abandonment loses a race to first intent attachment without releasing capacity", async t => {
+  const fixture = paymentFixture(t);
+  fixture.record.stripeSessionId = null;
+  fixture.beforeLock = () => { fixture.record.stripeSessionId = "pi_arrived"; };
+  assert.equal((await reviewNativePayment(8,51,true)).status.reconciliationStatus,"still_verifying");
+  assert.equal(fixture.counts.releases,0);
+  assert.equal(fixture.counts.credits,0);
+});
+
+test("Garage releases a checkout before the first sheet once and rejects a late confirmation", async t => {
+  const { record, counts } = paymentFixture(t);
+  record.stripeSessionId = null;
+  assert.equal((await reviewNativePayment(8,51)).status.reconciliationStatus,"retryable");
+  for (let i=0; i<2; i++) assert.equal((await reviewNativePayment(8,51,true)).status.reconciliationStatus,"closed");
+  await assert.rejects(confirmZeroAmountBooking(51),rejected("BOOKING_CANCELLED"));
+  assert.deepEqual(counts,{cancels:0,releases:1,credits:1,outbox:0});
+});
+
+test("Garage zero confirmation checks the stored balance, active intent and expiration under the lock", async t => {
+  const { record, counts } = paymentFixture(t);
+  await assert.rejects(confirmZeroAmountBooking(51),rejected("PAYMENT_REQUIRED"));
+  record.amount = 0;
+  await assert.rejects(confirmZeroAmountBooking(51),rejected("PAYMENT_REQUIRED"));
+  record.stripeSessionId = null;
+  record.paymentExpiresAt = "2020-01-01T00:00:00Z";
+  await assert.rejects(confirmZeroAmountBooking(51),rejected("PAYMENT_ATTEMPT_CLOSED"));
+  record.paymentExpiresAt = "2099-01-01T00:00:00Z";
+  for (let i=0; i<2; i++) assert.equal((await confirmZeroAmountBooking(51))?.isPaid,true);
+  assert.deepEqual(counts,{cancels:0,releases:0,credits:0,outbox:1});
+});
+
+const garageInput = { ...input, savedAddressId: address.id };
+
+test("Garage refuses a second open reservation before debiting credits or capacity", async t => {
+  const state = fixture(t);
+  const quote = await createNativeQuote(customer,randomUUID(),garageInput);
+  state.pendingId = 54;
+  await assert.rejects(createBookingFromQuote(customer, quote.id, randomUUID()),rejected("CHECKOUT_PENDING"));
+  assert.equal(state.reservations,0);
+  assert.equal(state.booking,undefined);
+});
+const schedule = { vehicleId: input.vehicleId, serviceId: input.serviceId, addressId: address.id, date: slot.date };
+
+test("Garage scheduling needs a real calendar day, saved car, eligible service and covered address, without a previous visit", async t => {
+  const state = fixture(t);
+  state.source.status = "cancelled";
+  assert.deepEqual(await getScheduledAvailability(customer, schedule), [slot]);
+  await assert.rejects(getScheduledAvailability(customer, { ...schedule, date: "2099-02-30" }), { name: "ZodError" });
+  await assert.rejects(getScheduledAvailability(customer, { ...schedule, addOnIds: ["unknown"] }), rejected("INVALID_ADD_ON"));
+  state.vehicle = false;
+  await assert.rejects(getScheduledAvailability(customer, schedule), rejected("VEHICLE_UNAVAILABLE"));
+  state.vehicle = true;
+  state.address.address = "123 Other Rd, Chandler, AZ 85225";
+  await assert.rejects(getScheduledAvailability(customer, schedule), rejected("OUTSIDE_SERVICE_AREA"));
+  state.address.address = address.address;
+  state.service.category = "premium";
+  await assert.rejects(getScheduledAvailability(customer, schedule), rejected("SERVICE_NOT_BOOKABLE"));
+  assert.equal(state.reservations, 0);
+});
+
+test("Garage does not quote a window lost between selection and review", async t => {
+  const state = fixture(t);
+  state.supply = false;
+  assert.deepEqual(await getScheduledAvailability(customer, schedule), []);
+  await assert.rejects(createNativeQuote(customer, randomUUID(), garageInput), rejected("TIME_SLOT_UNAVAILABLE"));
+  assert.equal(state.quote, undefined);
+  assert.equal(state.reservations, 0);
+});
+
+for (const change of ["capacity", "start", "price", "duration"] as const) {
+  test(`Garage rechecks ${change} when reserving the reviewed quote`, async t => {
+    const state = fixture(t);
+    const quote = await createNativeQuote(customer, randomUUID(), garageInput);
+    switch (change) {
+      case "capacity": state.supply = false; break;
+      case "start": state.slot.startTime = "10:15"; break;
+      case "price": state.service.price++; break;
+      case "duration": state.service.duration++; break;
+    }
+    await assert.rejects(createBookingFromQuote(customer, quote.id, randomUUID()),
+      rejected(change === "price" || change === "duration" ? "QUOTE_STALE" : "TIME_SLOT_UNAVAILABLE"));
+    assert.equal(state.reservations, 0);
+    assert.equal(state.booking, undefined);
   });
 }
+
+test("Garage retries one reservation and retains the server price and service duration", async t => {
+  const state = fixture(t);
+  state.service.price = 149;
+  state.service.duration = 90;
+  const key = randomUUID();
+  const quote = await createNativeQuote(customer, key, garageInput);
+  assert.equal((await createNativeQuote(customer, key, garageInput)).id, quote.id);
+  assert.equal(state.reservations, 0);
+  const booking = await createBookingFromQuote(customer, quote.id, key);
+  assert.equal(booking.scheduledDurationMinutes, 90);
+  assert.equal(booking.amount, 14900);
+  assert.equal((await createBookingFromQuote(customer, quote.id, key)).id, booking.id);
+  assert.equal(state.reservations, 1);
+});
+
+test("Garage Arrive Now can book without scheduled supply and never increments a slot", async t => {
+  const state = fixture(t);
+  state.supply = false;
+  const quote = await createNativeQuote(customer, randomUUID(), {
+    ...garageInput, fulfillmentMode: "asap", date: undefined, time: undefined, timeSlotId: undefined,
+  });
+  const booking = await createBookingFromQuote(customer, quote.id, randomUUID());
+  assert.equal(booking.timeSlotId, null);
+  assert.equal(booking.slotReservedAt, null);
+  assert.equal(booking.time, "ASAP");
+  assert.equal(state.reservations, 0);
+});

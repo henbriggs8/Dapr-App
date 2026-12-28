@@ -1,3 +1,8 @@
+import { dispatchProvider, routeOffer } from "./garage-routing";
+import { drivingRoute, forgetRoute, paidBookingStates, point, retainRoute, trackingSnapshot, traveling, validFix } from "./live-tracking";
+import { checkCarIsIdle, vehicleSummary, type AddressChanges } from "./garage-records";
+import { bookingDurations } from "./booking-duration";
+import { violatesUniqueConstraint } from "./postgres-errors";
 import { scheduledCapacityLock, scheduledProviderCapacity, serviceZip } from "./rebooking";
 import { NativeContractError } from "./native-contract-error";
 import { CANONICAL_SERVICE_CATALOG } from "@shared/service-catalog";
@@ -7,8 +12,8 @@ import { earningsForCompletedBooking } from "./booking-compensation";
 import { providerPayoutCents, resolveServiceSubtotalCents } from "./provider-compensation";
 import { users, bookings, services, timeSlots, vehicles, savedAddresses, pricingConfig, clerkStripeMapping, bookingPhotos, referrals, contactMessages, providerApplications, notificationEvents, User, Booking, InsertBooking, InsertUser, PricingConfig, Service, TimeSlot, InsertService, InsertTimeSlot, Vehicle, InsertVehicle, ClerkStripeMapping, InsertClerkStripeMapping, BookingPhoto, Referral, ContactMessage, InsertContactMessage, SavedAddress, ProviderApplication, InsertProviderApplication } from "@shared/schema";
 import { db } from "./db";
-import { assertBookingPaymentOpen } from "./unpaid-booking-cancellation";
-import { eq, and, gte, lte, gt, lt, desc, asc, sql, isNull, isNotNull, or, inArray } from "drizzle-orm";
+import { assertBookingPaymentOpen, cancelBooking } from "./booking-cancellation";
+import { eq, ne, and, gte, lte, gt, lt, desc, asc, sql, isNull, isNotNull, or, inArray } from "drizzle-orm";
 import session from "express-session";
 import createMemoryStore from "memorystore";
 import { scrypt, randomBytes } from "crypto";
@@ -84,21 +89,21 @@ export interface IStorage {
   getActiveBookings(providerId: number): Promise<Booking[]>;
   getProviderBookings(providerId: number): Promise<Booking[]>;
   updateBookingStatus(id: number, status: string, stage?: string): Promise<Booking>;
-  updateProviderLocation(userId: number, latitude: number, longitude: number): Promise<void>;
+  updateProviderLocation(userId: number, latitude: number, longitude: number, at?: string): Promise<void>;
   updateProviderStatus(userId: number, status: string): Promise<User>;
   getPricingConfig(): Promise<PricingConfig>;
   updatePricingConfig(config: Omit<PricingConfig, "id">): Promise<PricingConfig>;
   
   // Booking assignment system methods
   getNearbyProviders(latitude: number, longitude: number, radius: number): Promise<User[]>;
-  assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean }): Promise<Booking>;
+  assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean; marketplace?: boolean }): Promise<Booking>;
   acceptBooking(bookingId: number, providerId: number): Promise<Booking>;
   rejectBooking(bookingId: number, providerId: number): Promise<Booking>;
   getPassedJobs(): Promise<Booking[]>;
   findBookingAssignment(providerId: number): Promise<Booking | undefined>;
   getBookingsByTimeframe(providerId: number, timeframe: 'day' | 'week' | 'month'): Promise<Booking[]>;
   getUnassignedBookings(): Promise<Booking[]>;
-  getAdminDispatchBookings(): Promise<Booking[]>;
+  getAdminDispatchBookings(includeHistory?: boolean): Promise<Booking[]>;
   
   // Provider earnings and metrics
   getProviderEarnings(providerId: number, period?: string): Promise<{ 
@@ -143,8 +148,8 @@ export interface IStorage {
   getUserVehicles(userId: number): Promise<Vehicle[]>;
   getVehicleById(id: number): Promise<Vehicle | undefined>;
   createVehicle(vehicle: InsertVehicle): Promise<Vehicle>;
-  updateVehicle(id: number, updates: Partial<Vehicle>): Promise<Vehicle>;
-  deleteVehicle(id: number): Promise<boolean>;
+  updateVehicle(id: number, updates: Partial<Vehicle>, owner: number): Promise<Vehicle>;
+  deleteVehicle(id: number, owner: number): Promise<boolean>;
   
   // Service methods
   getServices(): Promise<Service[]>;
@@ -187,22 +192,12 @@ export interface IStorage {
   ): Promise<any[]>;
   
   // GPS Tracking methods
-  updateProviderLocationForBooking(
-    bookingId: number, 
-    latitude: number, 
-    longitude: number
-  ): Promise<Booking>;
+  updateProviderLocationForBooking(bookingId: number, providerId: number, latitude: number, longitude: number, at: string): Promise<Booking>;
   getActiveTrackingBookings(userId: number): Promise<Booking[]>;
-  calculateETA(
-    providerLat: number, 
-    providerLng: number, 
-    customerLat: number, 
-    customerLng: number
-  ): Promise<{ eta: string; distance: number }>;
   enableTrackingForBooking(bookingId: number): Promise<Booking>;
   // Time adjustment methods
   markOnTheWay(bookingId: number): Promise<Booking>;
-  markArrived(bookingId: number, baseDurationMinutes: number): Promise<Booking>;
+  markArrived(bookingId: number, _legacyDuration?: number): Promise<Booking>;
   updateTimeAdjustments(bookingId: number, adjustments: any[], providerNotes?: string): Promise<Booking>;
   updateBookingStage(bookingId: number, stage: string): Promise<Booking>;
 
@@ -241,9 +236,9 @@ export interface IStorage {
 
   // Saved address methods
   getSavedAddresses(userId: number): Promise<SavedAddress[]>;
-  createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean }): Promise<SavedAddress>;
-  updateSavedAddress(id: number, updates: Partial<Pick<SavedAddress, 'label' | 'address' | 'isDefault'>>): Promise<SavedAddress>;
-  deleteSavedAddress(id: number): Promise<boolean>;
+  createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean } & AddressChanges): Promise<SavedAddress>;
+  updateSavedAddress(id: number, updates: AddressChanges, owner: number): Promise<SavedAddress>;
+  deleteSavedAddress(id: number, owner: number): Promise<boolean>;
 
   sessionStore: session.Store;
 }
@@ -353,6 +348,7 @@ export class MemStorage implements IStorage {
       providerEarnings: 2900,
       startTime: new Date(Date.now() - 20 * 24 * 60 * 60 * 1000).toISOString(),
       endTime: new Date(Date.now() - 20 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000).toISOString(),
+      scheduledDurationMinutes: 30,
       serviceDuration: 30,
       assignedAt: null,
       acceptedAt: null,
@@ -503,6 +499,8 @@ export class MemStorage implements IStorage {
       serviceId: booking.serviceId,
       timeSlotId: booking.timeSlotId ?? null,
       vehicleId: booking.vehicleId ?? null,
+      vehicleSummary: booking.vehicleId && this.vehicles.get(booking.vehicleId)?.userId === booking.userId
+        ? vehicleSummary(this.vehicles.get(booking.vehicleId)!) : null,
       status: booking.status || 'pending',
       currentStage: booking.currentStage ?? null,
       rating: booking.rating ?? null,
@@ -520,6 +518,7 @@ export class MemStorage implements IStorage {
       providerEarnings: booking.providerEarnings ?? null,
       startTime: booking.startTime ?? null,
       endTime: booking.endTime ?? null,
+      scheduledDurationMinutes: booking.scheduledDurationMinutes ?? null,
       serviceDuration: booking.serviceDuration ?? null,
       assignedAt: booking.assignedAt ?? null,
       acceptedAt: booking.acceptedAt ?? null,
@@ -1092,6 +1091,7 @@ export class MemStorage implements IStorage {
       ...vehicle,
       id,
       color: vehicle.color || null,
+      bodyStyle: vehicle.bodyStyle ?? null,
       licensePlate: vehicle.licensePlate || null,
       notes: vehicle.notes || null
     };
@@ -1099,27 +1099,23 @@ export class MemStorage implements IStorage {
     return newVehicle;
   }
 
-  async updateVehicle(id: number, updates: Partial<Vehicle>): Promise<Vehicle> {
-    const vehicle = await this.getVehicleById(id);
-    if (!vehicle) {
-      throw new Error('Vehicle not found');
-    }
-    
-    const updatedVehicle = {
-      ...vehicle,
-      ...updates
-    };
-    
-    this.vehicles.set(id, updatedVehicle);
-    return updatedVehicle;
+  private carForChange(id: number, owner: number) {
+    const vehicle = this.vehicles.get(id);
+    if (!vehicle || vehicle.userId !== owner) throw new NativeContractError(404, "VEHICLE_NOT_FOUND", "Vehicle not found.");
+    const linked = [...this.bookings.values()].filter(b => b.vehicleId === id && b.userId === owner);
+    checkCarIsIdle(linked);
+    for (const booking of linked) booking.vehicleSummary ??= vehicleSummary(vehicle);
+    return vehicle;
   }
 
-  async deleteVehicle(id: number): Promise<boolean> {
-    const vehicle = await this.getVehicleById(id);
-    if (!vehicle) {
-      return false;
-    }
-    
+  async updateVehicle(id: number, updates: Partial<Vehicle>, owner: number): Promise<Vehicle> {
+    const updated = { ...this.carForChange(id, owner), ...updates, id, userId: owner };
+    this.vehicles.set(id, updated);
+    return updated;
+  }
+
+  async deleteVehicle(id: number, owner: number): Promise<boolean> {
+    this.carForChange(id, owner);
     return this.vehicles.delete(id);
   }
 
@@ -1127,7 +1123,8 @@ export class MemStorage implements IStorage {
     return Array.from(this.savedAddressesMap.values()).filter((a) => a.userId === userId);
   }
 
-  async createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean }): Promise<SavedAddress> {
+  async createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean } & AddressChanges): Promise<SavedAddress> {
+    if (![...this.savedAddressesMap.values()].some(a => a.userId === data.userId)) data = { ...data, isDefault: true };
     if (data.isDefault) {
       for (const [k, v] of this.savedAddressesMap.entries()) {
         if (v.userId === data.userId && v.isDefault) {
@@ -1136,14 +1133,14 @@ export class MemStorage implements IStorage {
       }
     }
     const id = this.currentSavedAddressId++;
-    const addr: SavedAddress = { id, ...data };
+    const addr: SavedAddress = { id, ...data, latitude: data.latitude ?? null, longitude: data.longitude ?? null };
     this.savedAddressesMap.set(id, addr);
     return addr;
   }
 
-  async updateSavedAddress(id: number, updates: Partial<Pick<SavedAddress, 'label' | 'address' | 'isDefault'>>): Promise<SavedAddress> {
+  async updateSavedAddress(id: number, updates: AddressChanges, owner: number): Promise<SavedAddress> {
     const existing = this.savedAddressesMap.get(id);
-    if (!existing) throw new Error('Address not found');
+    if (!existing || existing.userId !== owner) throw new NativeContractError(404, 'ADDRESS_NOT_FOUND', 'Address not found.');
     if (updates.isDefault) {
       for (const [k, v] of this.savedAddressesMap.entries()) {
         if (v.userId === existing.userId && v.isDefault && k !== id) {
@@ -1156,8 +1153,13 @@ export class MemStorage implements IStorage {
     return updated;
   }
 
-  async deleteSavedAddress(id: number): Promise<boolean> {
-    return this.savedAddressesMap.delete(id);
+  async deleteSavedAddress(id: number, owner: number): Promise<boolean> {
+    const existing = this.savedAddressesMap.get(id);
+    if (existing?.userId !== owner) return false;
+    this.savedAddressesMap.delete(id);
+    const next = [...this.savedAddressesMap.values()].find(a => a.userId === owner);
+    if (existing.isDefault && next) this.savedAddressesMap.set(next.id, { ...next, isDefault: true });
+    return true;
   }
 
   // Booking assignment system methods
@@ -1195,7 +1197,7 @@ export class MemStorage implements IStorage {
     return deg * (Math.PI/180);
   }
   
-  async assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean }): Promise<Booking> {
+  async assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean; marketplace?: boolean }): Promise<Booking> {
     const booking = await this.getBookingById(bookingId);
     if (!booking) {
       throw new Error('Booking not found');
@@ -1353,10 +1355,10 @@ export class MemStorage implements IStorage {
     );
   }
 
-  async getAdminDispatchBookings(): Promise<Booking[]> {
+  async getAdminDispatchBookings(includeHistory?: boolean): Promise<Booking[]> {
     const activeStatuses = new Set(["confirmed", "assigned", "on_the_way", "arrived", "in_progress"]);
     return Array.from(this.bookings.values()).filter(
-      booking => booking.isPaid === true && activeStatuses.has(booking.status),
+      booking => (booking.isPaid === true && activeStatuses.has(booking.status)) || Boolean(includeHistory && (booking.status === "cancelled" || (booking.isPaid && booking.status === "completed"))),
     );
   }
   
@@ -1566,21 +1568,6 @@ export class MemStorage implements IStorage {
   async getActiveTrackingBookings(userId: number): Promise<Booking[]> {
     return [];
   }
-  private memCalculateDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
-    const R = 3959;
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-      Math.sin(dLon/2) * Math.sin(dLon/2);
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-  }
-  async calculateETA(providerLat: number, providerLng: number, customerLat: number, customerLng: number): Promise<{ eta: string; distance: number }> {
-    const distance = this.memCalculateDistance(providerLat, providerLng, customerLat, customerLng);
-    const estimatedMinutes = Math.round((distance / 20) * 60);
-    const eta = new Date(Date.now() + estimatedMinutes * 60 * 1000).toISOString();
-    return { eta, distance };
-  }
   async enableTrackingForBooking(bookingId: number): Promise<Booking> {
     throw new Error("GPS tracking not implemented in MemStorage");
   }
@@ -1604,7 +1591,7 @@ export class MemStorage implements IStorage {
     return updated;
   }
 
-  async markArrived(bookingId: number, baseDurationMinutes: number): Promise<Booking> {
+  async markArrived(bookingId: number, _legacyDuration?: number): Promise<Booking> {
     throw new Error("markArrived not implemented in MemStorage");
   }
 
@@ -1702,7 +1689,7 @@ export class DatabaseStorage implements IStorage {
           .returning();
         return user;
       } catch (error: any) {
-        if (error?.code !== '23505' || attempt === 4) throw error;
+        if (!violatesUniqueConstraint(error, 'users_referral_code_unique') || attempt === 4) throw error;
       }
     }
     throw new Error('Unable to generate a unique referral code.');
@@ -1730,15 +1717,9 @@ export class DatabaseStorage implements IStorage {
     await db.delete(users).where(eq(users.id, id));
   }
 
-  async updateProviderLocation(userId: number, latitude: number, longitude: number): Promise<void> {
-    await db
-      .update(users)
-      .set({ 
-        latitude, 
-        longitude, 
-        lastLocationUpdate: new Date().toISOString() 
-      })
-      .where(eq(users.id, userId));
+  async updateProviderLocation(userId: number, latitude: number, longitude: number, at = new Date().toISOString()): Promise<void> {
+    await db.update(users).set({latitude, longitude, lastLocationUpdate: at})
+      .where(and(eq(users.id,userId), or(isNull(users.lastLocationUpdate), lt(users.lastLocationUpdate,at))));
   }
 
   async updateProviderStatus(userId: number, status: string): Promise<User> {
@@ -1759,6 +1740,13 @@ export class DatabaseStorage implements IStorage {
     let ref = 'DAPR-';
     for (let i = 0; i < 6; i++) ref += chars[Math.floor(Math.random() * chars.length)];
     return await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${booking.userId})`);
+      let summary: string | null = null;
+      if (booking.vehicleId != null) {
+        const [car] = await tx.select().from(vehicles).where(and(eq(vehicles.userId, booking.userId), eq(vehicles.id, booking.vehicleId)));
+        if (!car) throw new NativeContractError(403, "VEHICLE_ACCESS_DENIED", "Choose a saved vehicle.");
+        summary = vehicleSummary(car);
+      }
       if (window) {
         await tx.execute(scheduledCapacityLock);
         const [reserved] = await tx.update(timeSlots).set({ currentBookings: sql`${timeSlots.currentBookings} + 1` })
@@ -1796,6 +1784,8 @@ export class DatabaseStorage implements IStorage {
         .values({
           ...booking,
           bookingRef: ref,
+          vehicleSummary: summary,
+          ...(window ? {slotReservedAt: new Date().toISOString()} : {}),
           totalPrice: discountedTotal,
           referralDiscountCents: discountCents,
         } as any)
@@ -1874,6 +1864,7 @@ export class DatabaseStorage implements IStorage {
   }
 
   async updateBookingStatus(id: number, status: string, stage?: string): Promise<Booking> {
+    if (status === "cancelled") return (await cancelBooking(id, {admin: true})).booking;
     const updates: any = { status };
     if (stage) {
       updates.currentStage = stage;
@@ -1890,6 +1881,7 @@ export class DatabaseStorage implements IStorage {
     return db.transaction(async tx => {
       const [before] = await tx.select().from(bookings).where(eq(bookings.id, id)).limit(1).for("update");
       if (!before) throw new Error("Booking not found");
+      if (before.status === "cancelled") throw new NativeContractError(409, "BOOKING_CANCELLED", "This booking was cancelled.");
       if (status === "completed") {
         if (before.status === "completed") return before;
         updates.endTime = before.endTime || new Date().toISOString();
@@ -1897,21 +1889,6 @@ export class DatabaseStorage implements IStorage {
         updates.providerEarnings = await earningsForCompletedBooking(before, tx);
       }
       const [booking] = await tx.update(bookings).set(updates).where(eq(bookings.id, id)).returning();
-      if (status === "cancelled" && before.status !== "cancelled" && before.providerId) {
-        await tx.insert(notificationEvents).values({
-          eventType: "provider.job_cancelled",
-          bookingId: booking.id,
-          userId: booking.userId,
-          providerId: before.providerId,
-          recipient: `provider:${before.providerId}`,
-          channel: "push",
-          provider: "firebase",
-          notificationType: "provider_job_cancelled",
-          status: "pending",
-          idempotencyKey: `booking:${booking.id}:provider:${before.providerId}:cancelled`,
-          metadata: { event: "provider.job_cancelled", bookingId: String(booking.id) },
-        }).onConflictDoNothing({ target: notificationEvents.idempotencyKey });
-      }
       return booking;
     });
   }
@@ -2056,46 +2033,75 @@ export class DatabaseStorage implements IStorage {
     return newVehicle;
   }
 
-  async updateVehicle(id: number, updates: Partial<Vehicle>): Promise<Vehicle> {
-    const [vehicle] = await db
-      .update(vehicles)
-      .set(updates)
-      .where(eq(vehicles.id, id))
-      .returning();
-    return vehicle;
+  // Use the same per-customer transaction lock as native booking creation.
+  private changeVehicle(id: number, owner: number, updates?: Partial<Vehicle>): Promise<Vehicle> {
+    return db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${owner})`);
+      const owned = and(eq(vehicles.id, id), eq(vehicles.userId, owner));
+      const [existing] = await tx.select().from(vehicles).where(owned).for("update");
+      if (!existing) throw new NativeContractError(404, "VEHICLE_NOT_FOUND", "Vehicle not found.");
+      const linked = and(eq(bookings.userId, owner), eq(bookings.vehicleId, id));
+      checkCarIsIdle(await tx.select({status: bookings.status, paymentStatus: bookings.paymentStatus})
+        .from(bookings).where(linked).for("update"));
+      // Keep the original identity of legacy visits before changing the vehicle.
+      await tx.update(bookings).set({ vehicleSummary: vehicleSummary(existing) })
+        .where(and(linked, isNull(bookings.vehicleSummary)));
+      if (!updates) {
+        await tx.delete(vehicles).where(owned);
+        return existing;
+      }
+      const [saved] = await tx.update(vehicles).set({ ...updates, userId: owner, id }).where(owned).returning();
+      return saved;
+    });
   }
 
-  async deleteVehicle(id: number): Promise<boolean> {
-    const result = await db.delete(vehicles).where(eq(vehicles.id, id));
-    return (result.rowCount || 0) > 0;
+  async updateVehicle(id: number, updates: Partial<Vehicle>, owner: number): Promise<Vehicle> {
+    return this.changeVehicle(id, owner, updates);
+  }
+
+  async deleteVehicle(id: number, owner: number): Promise<boolean> {
+    await this.changeVehicle(id, owner);
+    return true;
   }
 
   async getSavedAddresses(userId: number): Promise<SavedAddress[]> {
-    return await db.select().from(savedAddresses).where(eq(savedAddresses.userId, userId));
+    return db.select().from(savedAddresses).where(eq(savedAddresses.userId, userId)).orderBy(asc(savedAddresses.id));
   }
 
-  async createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean }): Promise<SavedAddress> {
-    if (data.isDefault) {
-      await db.update(savedAddresses).set({ isDefault: false }).where(eq(savedAddresses.userId, data.userId));
-    }
-    const [addr] = await db.insert(savedAddresses).values(data).returning();
-    return addr;
+  async createSavedAddress(data: { userId: number; label: string; address: string; isDefault: boolean } & AddressChanges): Promise<SavedAddress> {
+    return db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${data.userId})`);
+      const owned = eq(savedAddresses.userId, data.userId);
+      const [first] = await tx.select({id: savedAddresses.id}).from(savedAddresses).where(owned).limit(1);
+      if (data.isDefault) await tx.update(savedAddresses).set({ isDefault: false }).where(owned);
+      const [addr] = await tx.insert(savedAddresses).values({...data, isDefault: data.isDefault || !first}).returning();
+      return addr;
+    });
   }
 
-  async updateSavedAddress(id: number, updates: Partial<Pick<SavedAddress, 'label' | 'address' | 'isDefault'>>): Promise<SavedAddress> {
-    if (updates.isDefault) {
-      const [existing] = await db.select().from(savedAddresses).where(eq(savedAddresses.id, id));
-      if (existing) {
-        await db.update(savedAddresses).set({ isDefault: false }).where(eq(savedAddresses.userId, existing.userId));
+  async updateSavedAddress(id: number, updates: AddressChanges, owner: number): Promise<SavedAddress> {
+    return db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${owner})`);
+      const owned = eq(savedAddresses.userId, owner);
+      if (updates.isDefault) await tx.update(savedAddresses).set({ isDefault: false }).where(owned);
+      const [saved] = await tx.update(savedAddresses).set(updates).where(and(owned, eq(savedAddresses.id, id))).returning();
+      if (!saved) throw new NativeContractError(404, "ADDRESS_NOT_FOUND", "Address not found.");
+      return saved;
+    });
+  }
+
+  async deleteSavedAddress(id: number, owner: number): Promise<boolean> {
+    return db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${owner})`);
+      const owned = eq(savedAddresses.userId, owner);
+      const [deleted] = await tx.delete(savedAddresses).where(and(owned, eq(savedAddresses.id, id))).returning();
+      if (!deleted) return false;
+      if (deleted.isDefault) {
+        const [next] = await tx.select().from(savedAddresses).where(owned).orderBy(asc(savedAddresses.id)).limit(1);
+        if (next) await tx.update(savedAddresses).set({isDefault: true}).where(eq(savedAddresses.id, next.id));
       }
-    }
-    const [addr] = await db.update(savedAddresses).set(updates).where(eq(savedAddresses.id, id)).returning();
-    return addr;
-  }
-
-  async deleteSavedAddress(id: number): Promise<boolean> {
-    const result = await db.delete(savedAddresses).where(eq(savedAddresses.id, id));
-    return (result.rowCount || 0) > 0;
+      return true;
+    });
   }
 
   async getNearbyProviders(latitude: number, longitude: number, radius: number): Promise<User[]> {
@@ -2135,8 +2141,15 @@ export class DatabaseStorage implements IStorage {
     return deg * (Math.PI / 180);
   }
 
-  async assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean }): Promise<Booking> {
+  async assignBookingToProvider(bookingId: number, providerId: number, options?: { acceptedByProvider?: boolean; notifyProvider?: boolean; marketplace?: boolean }): Promise<Booking> {
     return db.transaction(async tx => {
+    if (options?.marketplace) {
+      // Serialize competing claims and passes before re-checking the exact offer.
+      const [candidate] = await tx.select().from(bookings).where(eq(bookings.id,bookingId)).for("update");
+      if (!candidate || !routeOffer(candidate, await dispatchProvider(tx,providerId))) {
+        throw new NativeContractError(409, "JOB_UNAVAILABLE", "Job is no longer available");
+      }
+    }
     // Atomic update: only succeeds if the booking is still paid, confirmed, and unassigned.
     const [booking] = await tx
       .update(bookings)
@@ -2153,7 +2166,9 @@ export class DatabaseStorage implements IStorage {
           ? { acceptedAt: sql`COALESCE(${bookings.acceptedAt}, ${new Date().toISOString()})` }
           : {}),
         assignmentExpiry: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-        trackingEnabled: true
+        trackingEnabled: true,
+        providerLatitude:null, providerLongitude:null, estimatedArrival:null,
+        lastLocationUpdate:null, distanceToCustomer:null
       })
       .where(
         and(
@@ -2165,7 +2180,7 @@ export class DatabaseStorage implements IStorage {
       )
       .returning();
     if (!booking) {
-      throw new Error('Job is no longer available');
+      throw new NativeContractError(409,"JOB_UNAVAILABLE","Job is no longer available");
     }
     if (options?.notifyProvider) {
       await tx.insert(notificationEvents).values({
@@ -2187,46 +2202,28 @@ export class DatabaseStorage implements IStorage {
   }
 
   async acceptBooking(bookingId: number, providerId: number): Promise<Booking> {
-    const [booking] = await db
-      .update(bookings)
-      .set({
-        status: 'confirmed',
-        acceptedAt: new Date().toISOString()
-      })
-      .where(
-        and(
-          eq(bookings.id, bookingId),
-          eq(bookings.providerId, providerId)
-        )
-      )
+    const [booking] = await db.update(bookings)
+      .set({acceptedAt: new Date().toISOString(), currentStage: "assigned"})
+      .where(and(eq(bookings.id,bookingId), eq(bookings.providerId,providerId), eq(bookings.isPaid,true),
+        eq(bookings.status,"assigned"), isNull(bookings.acceptedAt), isNull(bookings.slotReservationReleasedAt)))
       .returning();
+    if (!booking) throw new NativeContractError(409,"JOB_UNAVAILABLE","Job is no longer available");
     return booking;
   }
 
   async rejectBooking(bookingId: number, providerId: number): Promise<Booking> {
-    // Read first so we can manipulate previousProviders in JS (avoids json/jsonb type mismatch)
-    const [current] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
-    if (!current) throw new Error("Booking not found");
-
-    const prevList = Array.isArray(current.previousProviders)
-      ? [...(current.previousProviders as number[])]
-      : [];
-    if (!prevList.includes(providerId)) prevList.push(providerId);
-
-    // If assigned to this provider → unassign; otherwise (available job) just mark as passed
-    const isAssigned = current.providerId === providerId;
-
-    const [updatedBooking] = await db
-      .update(bookings)
-      .set({
-        ...(isAssigned ? { providerId: null, status: 'pending' } : {}),
-        rejectedAt: new Date().toISOString(),
-        previousProviders: prevList,
-      })
-      .where(eq(bookings.id, bookingId))
-      .returning();
-
-    return updatedBooking;
+    // Return a declined assignment to the paid queue. A late rejection must not
+    // unassign a new pro or rewind a job which has already started.
+    const [booking] = await db.update(bookings).set({
+      providerId:null, status:"confirmed", currentStage:"confirmed", assignedAt:null, acceptedAt:null,
+      trackingEnabled:false, providerLatitude:null, providerLongitude:null, lastLocationUpdate:null,
+      estimatedArrival:null, distanceToCustomer:null, assignmentExpiry:null,
+      rejectedAt:new Date().toISOString(),
+      previousProviders:sql`(coalesce(${bookings.previousProviders}, '[]'::json)::jsonb || jsonb_build_array(${providerId}::integer))::json`,
+    }).where(and(eq(bookings.id,bookingId), eq(bookings.providerId,providerId), eq(bookings.isPaid,true),
+      inArray(bookings.status,["assigned","confirmed"]),isNull(bookings.slotReservationReleasedAt))).returning();
+    if (!booking) throw new NativeContractError(409,"JOB_UNAVAILABLE","Job is no longer available");
+    return booking;
   }
 
   async getPassedJobs(): Promise<Booking[]> {
@@ -2291,15 +2288,11 @@ export class DatabaseStorage implements IStorage {
       );
   }
 
-  async getAdminDispatchBookings(): Promise<Booking[]> {
-    return await db.select().from(bookings).where(
-      and(
-        eq(bookings.isPaid, true),
-        inArray(bookings.status, ["confirmed", "assigned", "on_the_way", "arrived", "in_progress"]),
-      ),
-    );
+  async getAdminDispatchBookings(includeHistory = false): Promise<Booking[]> {
+    const active = and(eq(bookings.isPaid, true), inArray(bookings.status, ["confirmed", "assigned", "on_the_way", "arrived", "in_progress"]));
+    const history = or(eq(bookings.status, "cancelled"), and(eq(bookings.isPaid, true), eq(bookings.status, "completed")));
+    return db.select().from(bookings).where(includeHistory ? or(active, history) : active);
   }
-
 
   async getProviderEarnings(providerId: number, period: string = 'month'): Promise<{
     totalEarnings: number;
@@ -2451,8 +2444,9 @@ export class DatabaseStorage implements IStorage {
     const existing = await this.getBookingById(bookingId);
     if (!existing) throw new Error("Booking not found");
     const startTime = existing.startTime || new Date().toISOString();
+    const duration = (await bookingDurations([bookingId])).get(bookingId);
     const estimatedCompletionTime = existing.estimatedCompletionTime
-      || new Date(new Date(startTime).getTime() + (existing.serviceDuration || 60) * 60 * 1000).toISOString();
+      ?? (duration ? new Date(Date.parse(startTime) + duration * 60_000).toISOString() : null);
     const [booking] = await db
       .update(bookings)
       .set({
@@ -2560,7 +2554,7 @@ export class DatabaseStorage implements IStorage {
     const claimed = await db
       .update(bookings)
       .set({ isPaid: true })
-      .where(and(eq(bookings.id, bookingId), eq(bookings.isPaid, false)))
+      .where(and(eq(bookings.id, bookingId), eq(bookings.isPaid, false), ne(bookings.status, "cancelled"), isNull(bookings.slotReservationReleasedAt)))
       .returning({ id: bookings.id });
     return claimed.length > 0;
   }
@@ -2632,168 +2626,56 @@ export class DatabaseStorage implements IStorage {
 
   // GPS Tracking methods
   async updateProviderLocationForBooking(
-    bookingId: number, 
-    latitude: number, 
-    longitude: number
+    bookingId: number, providerId: number, latitude: number, longitude: number, at: string
   ): Promise<Booking> {
-    const [booking] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
-    if (!booking) throw new Error("Booking not found");
-
-    // Calculate distance to customer if customer location exists
-    let distance = null;
-    let eta = null;
-    let customerLat = booking.serviceLatitude;
-    let customerLng = booking.serviceLongitude;
-
-    // If booking has no customer coords but has an address, geocode it once via Nominatim
-    if ((!customerLat || !customerLng) && booking.serviceLocation) {
-      try {
-        const encoded = encodeURIComponent(booking.serviceLocation);
-        const geoRes = await fetch(
-          `https://nominatim.openstreetmap.org/search?q=${encoded}&format=json&limit=1`,
-          { headers: { 'User-Agent': 'Dapr/1.0 (car wash app)' } }
-        );
-        const geoData = await geoRes.json();
-        if (Array.isArray(geoData) && geoData.length > 0) {
-          customerLat = parseFloat(geoData[0].lat);
-          customerLng = parseFloat(geoData[0].lon);
-          // Persist geocoded coords so future pings skip the API call
-          await db.update(bookings)
-            .set({ serviceLatitude: customerLat, serviceLongitude: customerLng })
-            .where(eq(bookings.id, bookingId));
-        }
-      } catch (geoErr) {
-        console.warn('Nominatim geocoding failed:', geoErr);
-      }
-    }
-
-    if (customerLat && customerLng) {
-      const route = await this.getDrivingRoute(latitude, longitude, customerLat, customerLng);
-      distance = route.distanceMiles;
-      eta = new Date(Date.now() + route.durationSeconds * 1000).toISOString();
-    }
-
-    const [updatedBooking] = await db
-      .update(bookings)
-      .set({
-        providerLatitude: latitude,
-        providerLongitude: longitude,
-        lastLocationUpdate: new Date().toISOString(),
-        distanceToCustomer: distance,
-        estimatedArrival: eta
-      })
-      .where(eq(bookings.id, bookingId))
-      .returning();
-
-    return updatedBooking;
+    const original = await this.getBookingById(bookingId);
+    const origin = point(latitude,longitude);
+    const unavailable = () => new NativeContractError(409,"TRACKING_INACTIVE","Location is unavailable for this trip.");
+    if (!original || !origin || providerId !== original.providerId || !traveling(original) || !validFix(at)) throw unavailable();
+    const target = point(original.serviceLatitude,original.serviceLongitude);
+    const route = target ? await drivingRoute(origin,target) : null;
+    if (!validFix(at)) throw unavailable();
+    // The provider can arrive, get reassigned or publish a newer fix while routing is in flight.
+    const [booking] = await db.update(bookings).set({
+      providerLatitude:latitude, providerLongitude:longitude, lastLocationUpdate:at,
+      distanceToCustomer:route?.distanceMiles ?? null,
+      estimatedArrival:route ? new Date(Date.parse(at) + route.durationSeconds * 1000).toISOString() : null
+    }).where(and(eq(bookings.id,bookingId),eq(bookings.providerId,providerId),eq(bookings.isPaid,true),
+      eq(bookings.trackingEnabled,true),eq(bookings.status,"on_the_way"),isNull(bookings.arrivalTime),
+      isNull(bookings.slotReservationReleasedAt),inArray(bookings.paymentStatus,paidBookingStates),
+      or(isNull(bookings.lastLocationUpdate),lt(bookings.lastLocationUpdate,at)))).returning();
+    if (!booking) throw unavailable();
+    retainRoute(booking,route);
+    return booking;
   }
 
   async getActiveTrackingBookings(userId: number): Promise<Booking[]> {
-    return await db
-      .select()
-      .from(bookings)
-      .where(
-        and(
-          eq(bookings.userId, userId),
-          or(
-            eq(bookings.status, 'assigned'),
-            eq(bookings.status, 'confirmed'),
-            eq(bookings.status, 'in_progress')
-          )
-        )
-      );
-  }
-
-  async calculateETA(
-    providerLat: number,
-    providerLng: number,
-    customerLat: number,
-    customerLng: number
-  ): Promise<{ eta: string; distance: number }> {
-    const route = await this.getDrivingRoute(providerLat, providerLng, customerLat, customerLng);
-    const eta = new Date(Date.now() + route.durationSeconds * 1000).toISOString();
-    return { eta, distance: route.distanceMiles };
-  }
-
-  /**
-   * Returns real driving duration + road distance via OSRM (free, no API key).
-   * Falls back to straight-line haversine @ 25 mph if OSRM is unreachable.
-   */
-  private async getDrivingRoute(
-    originLat: number,
-    originLng: number,
-    destLat: number,
-    destLng: number
-  ): Promise<{ durationSeconds: number; distanceMiles: number }> {
-    try {
-      const url =
-        `https://router.project-osrm.org/route/v1/driving/` +
-        `${originLng},${originLat};${destLng},${destLat}?overview=false`;
-
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 4000); // 4 s max
-
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
-
-      if (res.ok) {
-        const data = await res.json() as any;
-        if (data.code === 'Ok' && data.routes?.[0]) {
-          const { duration, distance } = data.routes[0];
-          return {
-            durationSeconds: Math.round(duration),               // OSRM → seconds
-            distanceMiles:   Math.round((distance / 1609.34) * 10) / 10, // metres → miles
-          };
-        }
-      }
-    } catch {
-      // timeout or network error — fall through to haversine
-    }
-
-    // Fallback: straight-line distance at 25 mph
-    const miles = this.calculateDistance(originLat, originLng, destLat, destLng);
-    const durationSeconds = Math.round((miles / 25) * 3600);
-    return { durationSeconds, distanceMiles: Math.round(miles * 10) / 10 };
+    return db.select().from(bookings).where(and(eq(bookings.userId,userId),eq(bookings.isPaid,true),
+      inArray(bookings.status,["assigned","confirmed","on_the_way","arrived","in_progress"])));
   }
 
   async enableTrackingForBooking(bookingId: number): Promise<Booking> {
     const [updatedBooking] = await db
       .update(bookings)
       .set({ trackingEnabled: true })
-      .where(eq(bookings.id, bookingId))
+      .where(and(eq(bookings.id, bookingId),eq(bookings.isPaid,true),isNotNull(bookings.providerId),
+        isNull(bookings.arrivalTime),isNull(bookings.slotReservationReleasedAt),
+        inArray(bookings.status,["confirmed","assigned","on_the_way"]),
+        inArray(bookings.paymentStatus,paidBookingStates)))
       .returning();
 
     return updatedBooking;
   }
 
-  async getTrackingInfo(bookingId: number): Promise<{
-    providerLocation: { lat: number; lng: number } | null;
-    customerLocation: { lat: number; lng: number } | null;
-    eta: string | null;
-    distance: number | null;
-    lastUpdate: string | null;
-  } | null> {
-    const [booking] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
-    
-    if (!booking || !booking.trackingEnabled) return null;
-
-    return {
-      providerLocation: booking.providerLatitude && booking.providerLongitude 
-        ? { lat: booking.providerLatitude, lng: booking.providerLongitude }
-        : null,
-      customerLocation: booking.serviceLatitude && booking.serviceLongitude
-        ? { lat: booking.serviceLatitude, lng: booking.serviceLongitude }
-        : null,
-      eta: booking.estimatedArrival,
-      distance: booking.distanceToCustomer,
-      lastUpdate: booking.lastLocationUpdate
-    };
+  async getTrackingInfo(bookingId: number) {
+    const booking = await this.getBookingById(bookingId);
+    return booking ? trackingSnapshot(booking) : null;
   }
-
 
   async markOnTheWay(bookingId: number): Promise<Booking> {
     const [booking] = await db.update(bookings)
-      .set({ status: 'on_the_way', currentStage: 'on_the_way' })
+      .set({ status: 'on_the_way', currentStage: 'on_the_way', trackingEnabled: true,
+        providerLatitude:null, providerLongitude:null, lastLocationUpdate:null, estimatedArrival:null, distanceToCustomer:null })
       .where(and(
         eq(bookings.id, bookingId),
         isNotNull(bookings.providerId),
@@ -2805,12 +2687,14 @@ export class DatabaseStorage implements IStorage {
     if (current?.status === 'on_the_way' && current.providerId) return current;
     throw new Error("Booking is not ready to be marked on the way");
   }
-  async markArrived(bookingId: number, baseDurationMinutes: number): Promise<Booking> {
+  async markArrived(bookingId: number, _legacyDuration?: number): Promise<Booking> {
     const arrivalTime = new Date().toISOString();
     const [booking] = await db
       .update(bookings)
       .set({
         arrivalTime: sql`COALESCE(${bookings.arrivalTime}, ${arrivalTime})`,
+        trackingEnabled:false, providerLatitude:null, providerLongitude:null, lastLocationUpdate:null,
+        estimatedArrival:null, distanceToCustomer:null,
 
         estimatedCompletionTime: null,
         extraTimeMinutes: 0,
@@ -2821,6 +2705,7 @@ export class DatabaseStorage implements IStorage {
       .where(and(eq(bookings.id, bookingId), inArray(bookings.status, ["assigned", "confirmed", "on_the_way", "arrived"])))
       .returning();
     if (!booking) throw new Error("Booking is not ready for arrival");
+    forgetRoute(bookingId);
     return booking;
   }
 
@@ -2842,10 +2727,9 @@ export class DatabaseStorage implements IStorage {
       .filter((a) => a.selected)
       .reduce((sum: number, a: any) => sum + a.minutes, 0);
 
-    const estimatedCompletionTime = new Date(
-      new Date(existing.startTime).getTime() +
-      ((existing.serviceDuration || 60) + extraTimeMinutes) * 60 * 1000
-    ).toISOString();
+    const baseMinutes = (await bookingDurations([bookingId], false)).get(bookingId);
+    const estimatedCompletionTime = baseMinutes
+      ? new Date(Date.parse(existing.startTime) + (baseMinutes + extraTimeMinutes) * 60_000).toISOString() : null;
 
     const updates: any = { timeAdjustments: adjustments, extraTimeMinutes, estimatedCompletionTime };
     if (providerNotes !== undefined) updates.providerNotes = providerNotes;

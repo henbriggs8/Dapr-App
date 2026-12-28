@@ -89,6 +89,7 @@ function relativeTime(ts: string | undefined): string {
 
 // Enhanced types for admin dashboard
 interface AdminBooking extends Booking {
+  estimatedDurationMinutes?: number | null;
   customerName?: string;
   providerName?: string;
   serviceName?: string;
@@ -655,7 +656,8 @@ export default function AdminDashboard() {
   const [supportFilter, setSupportFilter] = useState<"open" | "all" | "resolved">("open");
   const [appStatusFilter, setAppStatusFilter] = useState("all");
   const [expandedAppId, setExpandedAppId] = useState<number | null>(null);
-  const [selectedBooking, setSelectedBooking] = useState<AdminBooking | null>(null);
+  const [bookingDetailsId, setBookingDetailsId] = useState<number | null>(null);
+  const [tab, setTab] = useState("dispatch");
   const [completionBooking, setCompletionBooking] = useState<AdminBooking | null>(null);
   const [legacyApprovalUser, setLegacyApprovalUser] = useState<User | null>(null);
 
@@ -675,20 +677,21 @@ export default function AdminDashboard() {
 
   // Fetch all bookings (auto-refresh for dispatch)
   const { data: bookings = [], isLoading: bookingsLoading, dataUpdatedAt: bookingsUpdatedAt } = useQuery<AdminBooking[]>({
-    queryKey: ["/api/admin/bookings"],
+    queryKey: ["/api/admin/bookings", tab === "bookings" ? "history" : "active"],
     queryFn: async () => {
-      const res = await apiRequest("GET", "/api/admin/bookings");
+      const res = await apiRequest("GET", tab === "bookings" ? "/api/admin/bookings?includeHistory=true" : "/api/admin/bookings");
       return await res.json();
     },
     refetchInterval: 15000,
   });
+  const selectedBooking = bookings.find(booking => booking.id === bookingDetailsId);
   const { data: bookingNotificationEvents = [], isLoading: notificationEventsLoading } = useQuery<BookingNotificationEvent[]>({
     queryKey: ["/api/admin/bookings", selectedBooking?.id, "notification-events"],
     queryFn: async () => {
       const response = await apiRequest("GET", `/api/admin/bookings/${selectedBooking!.id}/notification-events`);
       return response.json();
     },
-    enabled: selectedBooking !== null,
+    enabled: Boolean(selectedBooking),
   });
 
   // Fetch provider status (auto-refresh)
@@ -1291,7 +1294,7 @@ export default function AdminDashboard() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => setSelectedBooking(booking)}>
+              <DropdownMenuItem onClick={() => setBookingDetailsId(booking.id)}>
                 <Icon icon={Eye} size="sm" className="mr-2" />
                 View Details
               </DropdownMenuItem>
@@ -1367,7 +1370,7 @@ export default function AdminDashboard() {
         </div>
 
         {/* Main Content */}
-        <Tabs defaultValue="dispatch" className="space-y-4">
+        <Tabs value={tab} onValueChange={setTab} className="space-y-4">
           <div className="overflow-x-auto -mx-3 px-3 sm:mx-0 sm:px-0">
             <TabsList className="inline-flex w-max min-w-full sm:grid sm:w-full sm:grid-cols-8 h-auto">
               <TabsTrigger value="dispatch" className="flex items-center gap-1 text-xs px-2 py-1.5 whitespace-nowrap">
@@ -1850,7 +1853,7 @@ export default function AdminDashboard() {
               <CardHeader>
                 <CardTitle>Booking Management</CardTitle>
                 <CardDescription>
-                  View and manage all upcoming appointments
+                  View upcoming appointments and booking history
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -1860,7 +1863,7 @@ export default function AdminDashboard() {
                 />
               </CardContent>
             </Card>
-            <Dialog open={selectedBooking !== null} onOpenChange={open => !open && setSelectedBooking(null)}>
+            <Dialog open={Boolean(selectedBooking)} onOpenChange={open => !open && setBookingDetailsId(null)}>
               <DialogContent className="max-w-lg">
                 <DialogHeader>
                   <DialogTitle>Booking #{selectedBooking?.bookingRef || selectedBooking?.id}</DialogTitle>
@@ -1870,6 +1873,7 @@ export default function AdminDashboard() {
                   <div className="grid grid-cols-2 gap-3 rounded-lg bg-gray-50 p-3">
                     <div><p className="text-xs text-gray-500">Status</p><p className="font-medium">{selectedBooking?.status}</p></div>
                     <div><p className="text-xs text-gray-500">Payment</p><p className="font-medium">{selectedBooking?.paymentStatus || "pending"}</p></div>
+                    <div><p className="text-xs text-gray-500">Estimated duration</p><p className="font-medium">{selectedBooking?.estimatedDurationMinutes ? `${selectedBooking.estimatedDurationMinutes} min` : "Unavailable"}</p></div>
                   </div>
                   <div>
                     <p className="font-medium mb-2">Notification history</p>

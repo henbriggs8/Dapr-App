@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { bookings, providerApplications, providerApplicationSetup, savedAddresses, services, timeSlots, users, vehicles } from "@shared/schema";
 import { db, pool } from "./db";
-import { createBookingFromQuote, createNativeQuote } from "./native-payment-contract";
-import { getRebookingOptions, rebookWindows } from "./rebooking";
+import { createBookingFromQuote, createNativeQuote, reviewNativePayment } from "./native-payment-contract";
+import { getRebookingOptions, getScheduledAvailability, rebookWindows } from "./rebooking";
 import { storage } from "./storage";
 import { requireLocalIntegrationDatabase } from "./test/isolated-integration";
 
@@ -57,10 +57,15 @@ try {
     getRebookingOptions(a.user.id, { sourceBookingId: a.source.id, addressId: a.address.id, vehicleId: a.car.id, serviceId, addOnIds });
   const ids = async (serviceId = wash.id, extras: string[] = []) => (await select(serviceId, extras)).slots.map(s => s.id);
 
+  const garage = async (date: string, serviceId = wash.id, addOnIds: string[] = []) =>
+    (await getScheduledAvailability(a.user.id, { addressId: a.address.id, vehicleId: a.car.id, serviceId, date, addOnIds })).map(s => s.id);
+  assert.deepEqual(await garage(weekend.date), []);
+  assert.deepEqual(await garage(morning.date), [morning.id, occupied.id, extension.id, boundary.id]);
   assert.equal((await ids())[0], morning.id);
   assert(!(await ids()).includes(weekend.id), "provider weekday coverage");
   await db.update(users).set({ currentStatus: "inactive" }).where(eq(users.id, pro.id));
   assert.deepEqual(await ids(), []);
+  assert.deepEqual(await garage(morning.date), []);
   await db.update(users).set({ currentStatus: "offline" }).where(eq(users.id, pro.id));
   assert.deepEqual(await rebookWindows(db, "85297", 30, a.car.id), []);
   const [work] = await db.insert(bookings).values({
@@ -69,6 +74,9 @@ try {
     serviceLocationType: "home", addOns: [{ id: "clay-bar", durationMinutes: 45 }],
     estimatedCompletionTime: "2099-01-06T18:30:00Z",
   }).returning();
+  assert.deepEqual(await garage(morning.date), [morning.id, boundary.id]);
+  assert.deepEqual(await garage(morning.date, detail.id), [boundary.id]);
+  assert.deepEqual(await garage(morning.date, wash.id, ["clay-bar"]), [boundary.id]);
   assert((await ids()).includes(morning.id), "a 30-minute service fits before occupied work");
   assert(!(await ids(detail.id)).includes(morning.id), "a 90-minute service overlaps occupied work");
   assert(!(await ids(wash.id, ["clay-bar"])).includes(morning.id), "requested add-on duration counts");
@@ -94,7 +102,7 @@ try {
   await db.update(timeSlots).set({ currentBookings: future.maxBookings }).where(eq(timeSlots.id, future.id));
   assert(!(await ids()).includes(future.id), "a full published slot is excluded");
 
-  type Checkout = "home" | "history" | "standard" | "legacy";
+  type Checkout = "home" | "history" | "standard" | "legacy" | "garage";
   async function prepare(owner: typeof a, slot: typeof morning, checkout: Checkout, service = wash) {
     if (checkout === "legacy") {
       return () => storage.createBooking({
@@ -104,18 +112,19 @@ try {
         serviceDuration: service.duration,
       }, { id: slot.id, date: slot.date, duration: service.duration });
     }
-    const context = checkout === "standard" ? undefined :
+    const context = checkout === "standard" || checkout === "garage" ? undefined :
       { sourceBookingId: owner.source.id, addressId: owner.address.id, source: checkout };
     const quote = await createNativeQuote(owner.user.id, randomUUID(), {
       serviceId: service.id, vehicleId: owner.car.id, fulfillmentMode: "scheduled", timeSlotId: slot.id,
       date: slot.date, time: slot.startTime, serviceLocation: owner.address.address, serviceLocationType: "home",
-      applyReferralCredits: false,
+      savedAddressId: checkout === "garage" ? owner.address.id : undefined, applyReferralCredits: false,
     }, context);
     return () => createBookingFromQuote(owner.user.id, quote.id, randomUUID());
   }
 
-  async function compete(first: typeof morning, second: typeof morning, other: Checkout = "history", service = wash) {
-    const [one, two] = await Promise.all([prepare(a, first, "home", service), prepare(b, second, other)]);
+  async function compete(first: typeof morning, second: typeof morning, other: Checkout = "history",
+                         service = wash, firstChannel: Checkout = "home") {
+    const [one, two] = await Promise.all([prepare(a, first, firstChannel, service), prepare(b, second, other)]);
     // Hold the inventory lock until PostgreSQL can see both reservations queued on it.
     const gate = await pool.connect();
     let attempts: Promise<PromiseSettledResult<Awaited<ReturnType<typeof createBookingFromQuote>>>[]>;
@@ -148,6 +157,10 @@ try {
   const left = await window("2099-01-13", "09:00", "09:30");
   const right = await window("2099-01-13", "09:15", "09:45");
   await compete(left, right);
+  const scarce = await window("2099-01-14", "09:00", "09:30", 1);
+  await compete(scarce, scarce, "garage", wash, "garage");
+  await compete(await window("2099-01-15", "09:00", "09:30"),
+                await window("2099-01-15", "09:30", "10:00"), "garage", detail);
   // A 90-minute repeat and a regular wash in the next published slot need the same pro.
   for (const [index, channel] of (["standard", "legacy"] as const).entries()) {
     const day = (offset: number) => `2099-02-${String(1 + index * 4 + offset).padStart(2, "0")}`;
@@ -164,7 +177,17 @@ try {
       assert.equal(rows.reduce((n, slot) => n + slot!.currentBookings, 0), 1);
     }
   }
+  const firstGarage = await window("2099-02-09", "08:00", "08:30");
+  const nextGarage = await window("2099-02-09", "09:00", "09:30");
+  const reserveGarage = await prepare(a, firstGarage, "garage", detail);
+  const otherGarage = await prepare(b, nextGarage, "garage");
+  const otherClassic = await prepare(b, nextGarage, "standard");
+  await reserveGarage();
+  await assert.rejects(otherGarage(), {code: "TIME_SLOT_UNAVAILABLE"});
+  await assert.rejects(otherClassic(), {code: "TIME_SLOT_UNAVAILABLE"});
   await provider("window_pro_2", true);
+  assert.deepEqual(await garage(nextGarage.date), [], "same vehicle cannot use overlapping supply even with a second pro");
+  await otherGarage();
   const early = await window("2099-02-10", "09:00", "09:30");
   const late = await window("2099-02-10", "09:30", "10:00");
   const repeat = await prepare(a, early, "home", detail);
@@ -172,6 +195,21 @@ try {
   await repeat();
   await regular();
   assert.equal((await storage.getTimeSlotById(late.id))?.currentBookings, 1);
+  // Cross-device checkout and abandonment serialize independently of Stripe.
+  const holdSlot = await window("2099-02-12", "09:00", "09:30", 1);
+  const [reserve, otherDevice] = await Promise.all([prepare(a, holdSlot, "garage"), prepare(a, holdSlot, "garage")]);
+  const [held, replay] = await Promise.all([reserve(), reserve()]);
+  assert.equal(held.id, replay.id);
+  await assert.rejects(otherDevice(), {code: "CHECKOUT_PENDING"});
+  await assert.rejects(reviewNativePayment(b.user.id, held.id, true), {code: "BOOKING_NOT_FOUND"});
+  assert.equal((await storage.getTimeSlotById(holdSlot.id))?.currentBookings, 1);
+  const releases = await Promise.all([reviewNativePayment(a.user.id, held.id, true), reviewNativePayment(a.user.id, held.id, true)]);
+  assert.ok(releases.every(result => result.status.reconciliationStatus === "closed"));
+  assert.equal((await storage.getTimeSlotById(holdSlot.id))?.currentBookings, 0);
+  const takeSlot = await prepare(b, holdSlot, "garage");
+  await takeSlot();
+  await reviewNativePayment(a.user.id, held.id, true);
+  assert.equal((await storage.getTimeSlotById(holdSlot.id))?.currentBookings, 1);
   // A failed legacy booking insert must roll back the preceding slot increment.
   const key = randomUUID();
   await db.update(bookings).set({ bookingIdempotencyKey: key }).where(eq(bookings.id, a.source.id));

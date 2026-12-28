@@ -43,7 +43,7 @@ export function nextAdminLifecycleAction(status: string): BookingLifecycleAction
 
 export interface BookingLifecycleDependencies {
   markOnTheWay(bookingId: number): Promise<Booking>;
-  markArrived(bookingId: number, baseDurationMinutes: number): Promise<Booking>;
+  markArrived(bookingId: number, baseDurationMinutes?: number): Promise<Booking>;
   startServiceTimer(bookingId: number): Promise<Booking>;
   completeServiceTimer(bookingId: number): Promise<Booking>;
   notifyCustomer(
@@ -138,7 +138,7 @@ export async function transitionBookingLifecycle(
       updated = await deps.markOnTheWay(booking.id);
       break;
     case "arrived":
-      updated = await deps.markArrived(booking.id, input.baseDurationMinutes ?? 60);
+      updated = await deps.markArrived(booking.id);
       break;
     case "start":
       updated = await deps.startServiceTimer(booking.id);

@@ -85,6 +85,7 @@ export const vehicles = pgTable("vehicles", {
   make: text("make").notNull(),
   model: text("model").notNull(),
   color: text("color"),
+  bodyStyle: text("body_style"),
   licensePlate: text("license_plate"),
   notes: text("notes")
 });
@@ -94,6 +95,8 @@ export const savedAddresses = pgTable("saved_addresses", {
   userId: integer("user_id").notNull(),
   label: text("label").notNull().default("home"),
   address: text("address").notNull(),
+  latitude: doublePrecision("latitude"),
+  longitude: doublePrecision("longitude"),
   isDefault: boolean("is_default").notNull().default(false),
 });
 
@@ -104,6 +107,7 @@ export const bookings = pgTable("bookings", {
   serviceId: integer("service_id").notNull(),
   timeSlotId: integer("time_slot_id"),
   vehicleId: integer("vehicle_id"),
+  vehicleSummary: text("vehicle_summary"),
   // Human-readable booking reference e.g. DAPR-A3X9K2
   bookingRef: text("booking_ref").unique(),
   // Status can be: 'pending', 'assigned', 'confirmed', 'in_progress', 'completed', 'cancelled'
@@ -125,6 +129,7 @@ export const bookings = pgTable("bookings", {
   providerEarnings: integer("provider_earnings"), // Provider's cut in cents
   startTime: text("start_time"), // When service actually started (ISO string)
   endTime: text("end_time"), // When service was completed (ISO string)
+  scheduledDurationMinutes: integer("scheduled_duration_minutes"), // Booked service and add-ons, before operational adjustments
   serviceDuration: integer("service_duration"), // Actual duration in minutes
   
   // Assignment system fields
@@ -211,13 +216,16 @@ export const notificationEvents = pgTable("notification_events", {
 
 export const bookingQuotes = pgTable("booking_quotes", {
   id: text("id").primaryKey(),
-  rebooking: jsonb("rebooking").$type<{ sourceBookingId: number; addressId: number; source: "home" | "history"; windowEndTime?: string; promoCode?: string }>(),
+  scheduledDurationMinutes: integer("scheduled_duration_minutes"),
+  rebooking: jsonb("rebooking").$type<{ sourceBookingId: number; addressId: number; source: "home" | "history"; windowEndTime?: string; promoCode?: string; attemptId?: string; startedAtMs?: number; failureRecorded?: boolean }>(),
   userId: integer("user_id").notNull(),
   idempotencyKey: text("idempotency_key").notNull(),
   requestFingerprint: text("request_fingerprint").notNull(),
   serviceId: integer("service_id").notNull(),
   timeSlotId: integer("time_slot_id"),
   vehicleId: integer("vehicle_id").notNull(),
+  vehicleSummary: text("vehicle_summary"),
+  savedAddressId: integer("saved_address_id"),
   serviceLocation: text("service_location").notNull(),
   serviceLocationType: text("service_location_type").notNull(),
   serviceLatitude: doublePrecision("service_latitude"),

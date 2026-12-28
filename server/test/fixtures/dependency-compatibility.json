@@ -93,6 +93,13 @@
           "primary": true
         },
         {
+          "name": "scheduled_duration_minutes",
+          "type": "integer",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
           "name": "rebooking",
           "type": "jsonb",
           "notNull": false,
@@ -138,6 +145,20 @@
           "name": "vehicle_id",
           "type": "integer",
           "notNull": true,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
+          "name": "vehicle_summary",
+          "type": "text",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
+          "name": "saved_address_id",
+          "type": "integer",
+          "notNull": false,
           "hasDefault": false,
           "primary": false
         },
@@ -315,6 +336,13 @@
           "primary": false
         },
         {
+          "name": "vehicle_summary",
+          "type": "text",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
           "name": "booking_ref",
           "type": "text",
           "notNull": false,
@@ -436,6 +464,13 @@
         {
           "name": "end_time",
           "type": "text",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
+          "name": "scheduled_duration_minutes",
+          "type": "integer",
           "notNull": false,
           "hasDefault": false,
           "primary": false
@@ -1938,6 +1973,20 @@
           "primary": false
         },
         {
+          "name": "latitude",
+          "type": "double precision",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
+          "name": "longitude",
+          "type": "double precision",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
           "name": "is_default",
           "type": "boolean",
           "notNull": true,
@@ -2274,6 +2323,13 @@
         },
         {
           "name": "color",
+          "type": "text",
+          "notNull": false,
+          "hasDefault": false,
+          "primary": false
+        },
+        {
+          "name": "body_style",
           "type": "text",
           "notNull": false,
           "hasDefault": false,

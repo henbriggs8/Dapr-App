@@ -1,7 +1,11 @@
+import { createCar, editCar, readAddress } from "./garage-records";
 import { deliverCustomerLaunchAlert, launchDeliveryFilter, registerCustomerLaunchAlerts } from "./customer-launch-alerts";
-import { requireServiceAddress } from "./customer-service-area";
+import { marketForZIP, requireServiceAddress } from "./customer-service-area";
+import { bookingDurations } from "./booking-duration";
 import { db } from "./db";
-import { getRebookingOptions, rebookingContextSchema, rebookingEventSchema } from "./rebooking";
+import { inArray } from "drizzle-orm";
+import { users as accountTable } from "@shared/schema";
+import { claimRebookPaymentFailure, getRebookingOptions, getScheduledAvailability, rebookingContextSchema, rebookingEventSchema } from "./rebooking";
 import { requireBookableService } from "./service-catalog";
 import { bookableServices, catalogService } from "@shared/service-catalog";
 import { loadBookingServiceSubtotals } from "./booking-compensation";
@@ -14,16 +18,16 @@ import { attachAuthenticatedWebSocketServer } from "./authenticated-websocket";
 import { setupAuth } from "./auth";
 import { registerClerkAccountRoutes } from "./clerk-account-routes";
 import { ReferralError, storage } from "./storage";
-import { insertBookingSchema, insertPricingConfigSchema, insertServiceSchema, insertTimeSlotSchema, insertVehicleSchema, insertContactMessageSchema, requiresGuardedVehicleVerificationApproval } from "@shared/schema";
+import { insertBookingSchema, insertPricingConfigSchema, insertServiceSchema, insertTimeSlotSchema, insertContactMessageSchema, requiresGuardedVehicleVerificationApproval } from "@shared/schema";
 import type { User, Vehicle } from "@shared/schema";
 import { ADD_ONS, ADD_ONS_BY_ID, resolveBookingAddOns } from "@shared/add-ons";
 import { clerkAuthMiddleware, ClerkRequest, resolveUserFromBearer } from "./clerk-middleware";
-import { cancelUnpaidNativeBooking } from "./unpaid-booking-cancellation";
+import { cancelBooking } from "./booking-cancellation";
 import { clerkClient } from "@clerk/clerk-sdk-node";
 import fs from "fs";
 import path from "path";
 import { canAccessBookingTracking, canMutateAssignedBooking, isAllowedProviderStage, isAllowedProviderStatusTransition, serializeAvailableJob, serializePublicProvider, unknownAddOnIds } from "./booking-route-safety";
-import { reconcileExpiredRebooks, attachNativePaymentIntent, confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, markNativeBookingPaid, NativeContractError, nativePaymentStatus, redeemFreeWashCreditBooking, refundReferralCreditsForFailedPayment, serializeQuote } from "./native-payment-contract";
+import { reconcileExpiredNativeCheckouts, attachNativePaymentIntent, confirmZeroAmountBooking, createBookingFromQuote, createNativeQuote, markNativeBookingPaid, NativeContractError, reviewNativePayment, redeemFreeWashCreditBooking, refundReferralCreditsForFailedPayment, serializeQuote } from "./native-payment-contract";
 import { getAsapAvailability } from "./asap-availability";
 import { publishTimeSlotCapacity, TimeSlotCapacityConflictError, unpublishTimeSlotCapacity } from "./time-slot-capacity";
 import { approveVehicleVerification, registerProviderVerificationRoutes } from "./provider-verification-routes";
@@ -37,7 +41,12 @@ import { createBookingNotifier, lifecycleEventForStatusChange } from "./booking-
 import { dispatchNotificationBatch, getBookingNotificationEvents, runPaidBookingNotificationDispatch } from "./paid-booking-notifications";
 import { loadProviderEligibility, setProviderAvailability, touchProviderHeartbeat } from "./provider-eligibility";
 import { approveLegacyProvider, LegacyProviderApprovalError } from "./legacy-provider-approval";
-import { passMarketplaceBooking, providerHasPassed } from "./provider-marketplace";
+import { passMarketplaceBooking } from "./provider-marketplace";
+import { dispatchProvider, routeOffer } from "./garage-routing";
+import { z } from "zod";
+import { nativeTip, rateGarageVisit, receiveTip, reviewInput, setupGarageCard, testPayments, tipCents,
+  tipCommand, tipContract, webTip } from "./garage-aftercare";
+import { customerVisit, paidBookingStates, readLocation, readTripLocation, trackingSnapshot, traveling } from "./live-tracking";
 import { BookingLifecycleError, canUseAdminLifecycle, nextAdminLifecycleAction, transitionBookingLifecycle, type BookingLifecycleAction } from "./booking-lifecycle";
 
 function isAdmin(req: Request, res: Response, next: NextFunction) {
@@ -161,7 +170,8 @@ async function resolveOrCreateStripeCustomerId(user: Express.User): Promise<stri
         const newId = await createStripeCustomer(
           user.email || undefined,
           user.phone || undefined,
-          user.name || undefined
+          user.name || undefined,
+          `dapr:user:${user.id}:stripe-customer`,
         );
         await storage.upsertClerkStripeMapping(clerkUserId, newId);
         mapping = { ...(mapping ?? { id: 0, email: null, phone: null, name: null, createdAt: new Date().toISOString() }), clerkUserId, stripeCustomerId: newId };
@@ -175,7 +185,8 @@ async function resolveOrCreateStripeCustomerId(user: Express.User): Promise<stri
     const newId = await createStripeCustomer(
       user.email || undefined,
       user.phone || undefined,
-      user.name || undefined
+      user.name || undefined,
+      `dapr:user:${user.id}:stripe-customer`,
     );
     await storage.updateUserStripeCustomerId(user.id, newId);
     return newId;
@@ -208,20 +219,12 @@ function stripeErrorMetadata(error: unknown) {
 }
 
 /**
- * Removes a Customer reference from every local cache and recreates it using the
+ * Replaces a stale Customer reference in both local caches using the
  * currently configured Stripe environment. This is called only after Stripe has
  * explicitly rejected the saved Customer as missing.
  */
-async function recoverStaleStripeCustomerId(user: Express.User): Promise<string> {
+async function recoverStaleStripeCustomerId(user: Express.User, staleCustomerId: string): Promise<string> {
   const clerkUserId = clerkUserIdFor(user);
-  try {
-    await storage.updateUserStripeCustomerId(user.id, null);
-    if (clerkUserId) await storage.deleteClerkStripeMapping(clerkUserId);
-  } catch (error) {
-    console.error("[Stripe] Stale customer reset failed", { userId: user.id, ...stripeErrorMetadata(error) });
-    throw new NativeContractError(500, "STALE_CUSTOMER_RESET_FAILED", "The saved payment profile could not be reset. Please try again.");
-  }
-
   const { createStripeCustomer } = await import("./payment-service");
   let customerId: string;
   try {
@@ -229,6 +232,7 @@ async function recoverStaleStripeCustomerId(user: Express.User): Promise<string>
       user.email || undefined,
       user.phone || undefined,
       user.name || undefined,
+      `dapr:user:${user.id}:replace:${staleCustomerId}`,
     );
   } catch (error) {
     console.error("[Stripe] Replacement customer creation failed", { userId: user.id, ...stripeErrorMetadata(error) });
@@ -267,7 +271,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     dispatchLaunchEmails();
     if (!reconcilingHolds) {
       reconcilingHolds = true;
-      void reconcileExpiredRebooks(lastHoldId)
+      void reconcileExpiredNativeCheckouts(lastHoldId)
         .then(cursor => { lastHoldId = cursor; })
         .catch(() => { console.error("[Rebooking] Could not reconcile expired reservations"); })
         .finally(() => { reconcilingHolds = false; });
@@ -304,7 +308,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
 
   const lifecycleDependencies = {
     markOnTheWay: (bookingId: number) => storage.markOnTheWay(bookingId),
-    markArrived: (bookingId: number, baseDurationMinutes: number) => storage.markArrived(bookingId, baseDurationMinutes),
+    markArrived: (bookingId: number) => storage.markArrived(bookingId),
     startServiceTimer: (bookingId: number) => storage.startServiceTimer(bookingId),
     completeServiceTimer: (bookingId: number) => storage.completeServiceTimer(bookingId),
     notifyCustomer: async (event: any, booking: any) => {
@@ -451,8 +455,14 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       const existing = await storage.getBookingById(bookingId);
       if (!existing) return res.status(404).json({ error: "Booking not found" });
       if (!canAccessBookingTracking(req.user, existing)) return res.status(403).json({ error: "Access denied" });
+      if (!existing.isPaid || !existing.providerId || existing.arrivalTime || existing.slotReservationReleasedAt ||
+          !paidBookingStates.includes(existing.paymentStatus ?? "") ||
+          !["confirmed","assigned","on_the_way"].includes(existing.status)) {
+        return res.status(409).json({code:"TRACKING_INACTIVE", error:"This trip is not active."});
+      }
       const booking = await storage.enableTrackingForBooking(bookingId);
-      res.json(booking);
+      if (!booking) return res.status(409).json({code:"TRACKING_INACTIVE", error:"This trip is not active."});
+      res.set("Cache-Control","no-store").json(customerVisit(booking));
     } catch (error) {
       console.error("Enable tracking error:", error);
       res.status(500).json({ error: "Failed to enable tracking" });
@@ -464,7 +474,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     
     try {
       const bookings = await storage.getActiveTrackingBookings(req.user.id);
-      res.json(bookings);
+      res.set("Cache-Control","no-store").json(bookings.map(customerVisit));
     } catch (error) {
       console.error("Get active tracking bookings error:", error);
       res.status(500).json({ error: "Failed to get active bookings" });
@@ -480,8 +490,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       const booking = await storage.getBookingById(bookingId);
       if (!booking) return res.status(404).json({ error: "Booking not found" });
       if (!canAccessBookingTracking(req.user, booking)) return res.status(403).json({ error: "Access denied" });
-      const trackingInfo = await storage.getTrackingInfo(bookingId);
-      res.json(trackingInfo);
+      // Use the exact row checked above. Never return the next provider's fix
+      // to a client that was authorized against a previous assignment.
+      res.set("Cache-Control","no-store").json(trackingSnapshot(booking));
     } catch (error) {
       console.error("Get tracking info error:", error);
       res.status(500).json({ error: "Failed to get tracking info" });
@@ -496,16 +507,14 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   app.post("/api/provider/location", isProvider, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
 
-    const { latitude, longitude } = req.body;
-    if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90
-      || typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-      return res.status(400).json({ code: "INVALID_COORDINATES", error: "Valid latitude and longitude are required." });
-    }
+    const fix = readLocation(req.body);
+    if (!fix) return res.status(400).json({code:"INVALID_COORDINATES",error:"A fresh location is required."});
+    const {lat:latitude,lng:longitude} = fix;
     const eligibility = await loadProviderEligibility(req.user.id);
     if (!eligibility?.result.eligible) {
       return res.status(403).json({ code: eligibility?.result.code ?? "PROVIDER_REQUIRED", error: "Provider must be active, online, and present." });
     }
-    await storage.updateProviderLocation(req.user.id, latitude, longitude);
+    await storage.updateProviderLocation(req.user.id, latitude, longitude, fix.at);
     await touchProviderHeartbeat(req.user.id);
     res.json({ success: true });
   });
@@ -514,36 +523,22 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     if (!req.user) return res.sendStatus(401);
 
     try {
-      const bookingId = parseInt(req.params.bookingId);
-      const { latitude, longitude } = req.body;
-      if (isNaN(bookingId)) return res.status(400).json({ error: "Invalid booking ID" });
-      if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90
-        || typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-        return res.status(400).json({ code: "INVALID_COORDINATES", error: "Valid latitude and longitude are required." });
-      }
-      const existing = await loadProviderMutableBooking(req, res, bookingId);
+      const bookingId = Number(req.params.bookingId);
+      if (!Number.isSafeInteger(bookingId) || bookingId <= 0) return res.status(400).json({error:"Invalid booking ID"});
+      const fix = readTripLocation(req.body);
+      if (!fix) return res.status(400).json({code:"INVALID_COORDINATES",error:"A fresh location is required."});
+      const existing = await loadProviderMutableBooking(req,res,bookingId);
       if (!existing) return;
-      if (!["assigned", "confirmed", "on_the_way", "arrived", "in_progress"].includes(existing.status)) {
-        return res.status(409).json({ code: "INVALID_BOOKING_STATE", error: "Location cannot be updated in the current booking state" });
+      if (existing.providerId !== req.user.id || !traveling(existing)) {
+        return res.status(409).json({code:"TRACKING_INACTIVE",error:"Location sharing is only available on the way."});
       }
-      
-      const booking = await storage.updateProviderLocationForBooking(bookingId, latitude, longitude);
+      const booking = await storage.updateProviderLocationForBooking(bookingId,req.user.id,fix.lat,fix.lng,fix.at);
       await touchProviderHeartbeat(req.user.id);
-      
-      // Broadcast location update via WebSocket
-      const message = JSON.stringify({
-        type: 'location_update',
-        bookingId,
-        latitude,
-        longitude,
-        eta: booking.estimatedArrival,
-        distance: booking.distanceToCustomer
-      });
-      
-      sendBookingEvent(booking, JSON.parse(message));
-      
-      res.json(booking);
+      sendBookingEvent(booking, {type:"location_update",bookingId,latitude:fix.lat,longitude:fix.lng,
+        eta:booking.estimatedArrival,distance:booking.distanceToCustomer,lastUpdate:fix.at});
+      res.set("Cache-Control","no-store").json({success:true});
     } catch (error) {
+      if (error instanceof NativeContractError) return nativeContractError(res,error);
       console.error("Update provider location for booking error:", error);
       res.status(500).json({ error: "Failed to update location" });
     }
@@ -580,21 +575,18 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   app.patch("/api/provider/location", isProvider, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
 
-    const { latitude, longitude } = req.body;
-    if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90
-      || typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-      return res.status(400).json({ code: "INVALID_COORDINATES", error: "Valid latitude and longitude are required." });
-    }
+    const fix = readLocation(req.body);
+    if (!fix) return res.status(400).json({code:"INVALID_COORDINATES",error:"A fresh location is required."});
+    const {lat:latitude,lng:longitude} = fix;
     const eligibility = await loadProviderEligibility(req.user.id);
     if (!eligibility?.result.eligible) {
       return res.status(403).json({ code: eligibility?.result.code ?? "PROVIDER_REQUIRED", error: "Provider must be active, online, and present." });
     }
-    await storage.updateProviderLocation(req.user.id, latitude, longitude);
+    await storage.updateProviderLocation(req.user.id, latitude, longitude, fix.at);
     await touchProviderHeartbeat(req.user.id);
     
-    // Return the updated user object
     const updatedUser = await storage.getUser(req.user.id);
-    res.json(updatedUser);
+    res.json(updatedUser ? safeProviderProfile(updatedUser) : {success:true});
   });
 
   // User profile update endpoint
@@ -687,6 +679,15 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     }
   });
 
+  app.post("/api/availability/scheduled", resolveUserFromBearer, async (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    try {
+      return res.set("Cache-Control", "no-store").json(await getScheduledAvailability(req.user.id, req.body));
+    } catch (error) {
+      return nativeContractError(res, error);
+    }
+  });
+
   app.post("/api/rebooking/options", resolveUserFromBearer, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     try {
@@ -696,11 +697,21 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     }
   });
 
-  app.post("/api/rebooking/events", resolveUserFromBearer, (req, res) => {
+  app.post("/api/rebooking/events", resolveUserFromBearer, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     const event = rebookingEventSchema.safeParse(req.body);
     if (!event.success) return res.sendStatus(400);
-    console.info("[Rebooking]", JSON.stringify(event.data));
+    const {quoteId, ...payload} = event.data;
+    if (quoteId && payload.event === "rebook_failed") {
+      try {
+        const failure = await claimRebookPaymentFailure(req.user.id, quoteId, payload.attempt);
+        if (failure) console.info("[Rebooking]", JSON.stringify(failure));
+      } catch (error) {
+        return nativeContractError(res, error);
+      }
+    } else {
+      console.info("[Rebooking]", JSON.stringify(payload));
+    }
     return res.sendStatus(204);
   });
 
@@ -733,19 +744,25 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       const bookingId = Number(req.params.id);
       if (!Number.isInteger(bookingId) || bookingId <= 0) throw new NativeContractError(400, "INVALID_BOOKING_ID", "Invalid booking ID.");
       const idempotencyKey = requireIdempotencyKey(req);
-      const booking = await nativePaymentStatus(req.user.id, bookingId);
-      if (!booking) throw new NativeContractError(404, "BOOKING_NOT_FOUND", "Booking not found.");
-      if (booking.isPaid) return res.json({ bookingId, amountCents: booking.amount ?? 0, paymentStatus: booking.paymentStatus, clientSecret: null });
-      if (["payment_failed", "payment_cancelled", "payment_expired", "failed", "cancelled", "expired"].includes((booking.paymentStatus ?? "").toLowerCase())) {
-        throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "This payment attempt is closed; create a new quote and booking.");
+      res.set("Cache-Control", "no-store");
+      const { booking, status } = await reviewNativePayment(req.user.id, bookingId);
+      if (status.reconciliationStatus === "closed") {
+        throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "This checkout is closed.");
+      }
+      if (booking.isPaid) return res.json({ bookingId, amountCents: status.amountCents, paymentStatus: booking.paymentStatus, clientSecret: null });
+      if (status.reconciliationStatus === "still_verifying") {
+        throw new NativeContractError(409, "PAYMENT_STILL_VERIFYING", "Check the original payment before continuing.");
       }
       requireServiceAddress(booking.serviceLocation);
       const amountCents = booking.amount ?? Math.round((booking.totalPrice ?? 0) * 100);
       if (amountCents === 0) {
         const paid = await confirmZeroAmountBooking(booking.id);
-        if (paid) void runPaidBookingNotificationDispatch();
-        return res.json({ bookingId, amountCents: 0, paymentStatus: paid?.paymentStatus ?? "paid", clientSecret: null });
+        if (!paid?.isPaid) throw new NativeContractError(409, "PAYMENT_STILL_VERIFYING", "Check the booking before continuing.");
+        void runPaidBookingNotificationDispatch();
+        return res.json({ bookingId, amountCents: 0, paymentStatus: paid.paymentStatus, clientSecret: null });
       }
+      const includeCustomerSession = req.body?.includeCustomerSession === true;
+      const { nativeCustomerSheetAccess } = await import("./payment-service");
       if (booking.stripeSessionId) {
         const { nativePaymentIntentDisposition, retrievePaymentSheetIntent, validateNativePaymentIntent } = await import("./payment-service");
         const existing = await retrievePaymentSheetIntent(booking.stripeSessionId);
@@ -773,11 +790,14 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
           throw new NativeContractError(410, "PAYMENT_ATTEMPT_CLOSED", "This payment attempt is closed; create a new quote and booking.");
         }
         if (disposition === "reusable" && existing.client_secret) {
-          return res.json({ bookingId, paymentIntentId: existing.id, intentStatus: existing.status, clientSecret: existing.client_secret, amountCents: existing.amount, currency: existing.currency, paymentStatus: booking.paymentStatus });
+          const customer = typeof existing.customer === "string" ? existing.customer : existing.customer?.id;
+          const access = await nativeCustomerSheetAccess(customer, includeCustomerSession && customer === req.user.stripeCustomerId);
+          return res.json({ ...access, bookingId, paymentIntentId: existing.id, intentStatus: existing.status, clientSecret: existing.client_secret, amountCents: existing.amount, currency: existing.currency, paymentStatus: booking.paymentStatus });
         }
         throw new NativeContractError(409, "PAYMENT_INTENT_UNAVAILABLE", "The existing payment is still resolving. Check its status before trying again.");
       }
-      const customerId = await resolveOrCreateStripeCustomerId(req.user);
+      let customerId = await resolveOrCreateStripeCustomerId(req.user);
+      if (!customerId) throw new NativeContractError(502, "STRIPE_CUSTOMER_UNAVAILABLE", "Your payment profile could not be verified. Please try again.");
       const { createNativePaymentSheetIntent, isMissingStripeCustomerError, stripeEnvironment } = await import("./payment-service");
       let intent;
       try {
@@ -799,12 +819,12 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
           stripeEnvironment: stripeEnvironment(),
           staleCustomerRef: `cus_…${customerId.slice(-6)}`,
         });
-        const recoveredCustomerId = await recoverStaleStripeCustomerId(req.user);
+        customerId = await recoverStaleStripeCustomerId(req.user, customerId);
         try {
           intent = await createNativePaymentSheetIntent({
             bookingId,
             amountCents,
-            customerId: recoveredCustomerId,
+            customerId,
             idempotencyKey: `native:${bookingId}:payment:customer-recovery`,
           });
         } catch (recoveryError) {
@@ -818,31 +838,26 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         }
       }
       await attachNativePaymentIntent(bookingId, idempotencyKey, intent.paymentIntentId);
-      return res.status(201).json({ bookingId, ...intent, currency: "usd", paymentStatus: "payment_pending" });
+      const access = await nativeCustomerSheetAccess(customerId, includeCustomerSession);
+      return res.status(201).json({ ...access, bookingId, ...intent, currency: "usd", paymentStatus: "payment_pending" });
     } catch (error) {
       return nativeContractError(res, error);
     }
   });
 
-  app.get("/api/bookings/:id/payment-status", resolveUserFromBearer, async (req, res) => {
+  const paymentReviewHandler = (abandon: boolean) => async (req: Request, res: Response) => {
     if (!req.user) return res.sendStatus(401);
     try {
       const bookingId = Number(req.params.id);
-      if (!Number.isInteger(bookingId) || bookingId <= 0) throw new NativeContractError(400, "INVALID_BOOKING_ID", "Invalid booking ID.");
-      const booking = await nativePaymentStatus(req.user.id, bookingId);
-      return res.json({
-        bookingId: booking!.id,
-        bookingStatus: booking!.status,
-        paymentStatus: booking!.paymentStatus,
-        isPaid: booking!.isPaid,
-        reconciliationStatus: booking!.isPaid ? "confirmed" : "still_verifying",
-        amountCents: booking!.amount ?? Math.round((booking!.totalPrice ?? 0) * 100),
-        paymentExpiresAt: booking!.paymentExpiresAt,
-      });
+      if (!Number.isSafeInteger(bookingId) || bookingId <= 0) throw new NativeContractError(400, "INVALID_BOOKING_ID", "Invalid booking ID.");
+      const { status } = await reviewNativePayment(req.user.id, bookingId, abandon);
+      return res.set("Cache-Control", "no-store").json(status);
     } catch (error) {
       return nativeContractError(res, error);
     }
-  });
+  };
+  app.get("/api/bookings/:id/payment-status", resolveUserFromBearer, paymentReviewHandler(false));
+  app.post("/api/bookings/:id/abandon-checkout", resolveUserFromBearer, paymentReviewHandler(true));
 
   // Legacy web booking creation retained temporarily; native clients must not call it.
   app.post("/api/bookings/legacy", resolveUserFromBearer, async (req, res) => {
@@ -969,6 +984,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         providerEarnings: null,
         startTime: null,
         endTime: null,
+        scheduledDurationMinutes: totalDuration,
         serviceDuration: totalDuration,
         
         // Assignment system fields
@@ -1029,7 +1045,8 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     if (!req.user) return res.sendStatus(401);
 
     const bookings = await storage.getUserBookings(req.user.id);
-    res.json(bookings);
+    const durations = await bookingDurations(bookings.map(b => b.id));
+    res.set("Cache-Control","no-store").json(bookings.map(b => ({...customerVisit(b), estimatedDurationMinutes: durations.get(b.id)})));
   });
   
   app.get("/api/bookings/:id", resolveUserFromBearer, async (req, res) => {
@@ -1057,10 +1074,11 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     let providerName: string | null = null;
     if (booking.providerId) {
       const provider = await storage.getUser(booking.providerId);
-      providerName = provider?.name || provider?.username || null;
+      providerName = provider?.name?.trim() || null;
     }
     
-    res.json({ ...booking, providerName });
+    const durations = await bookingDurations([id]);
+    res.set("Cache-Control","no-store").json({ ...customerVisit(booking), providerName, estimatedDurationMinutes: durations.get(id) });
   });
   
   app.get("/api/provider/active-bookings", async (req, res) => {
@@ -1096,7 +1114,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
           .map(vehicle => [vehicle.id, vehicle])
       );
 
-      const providerSubtotals = await loadBookingServiceSubtotals(providerBookings);
+      const [providerSubtotals, durations] = await Promise.all([
+        loadBookingServiceSubtotals(providerBookings), bookingDurations(providerBookings.map(b => b.id)),
+      ]);
       res.json(providerBookings.map(booking => {
         const customer = customerMap.get(booking.userId);
         const vehicle = typeof booking.vehicleId === "number"
@@ -1112,7 +1132,8 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
           totalPrice: booking.totalPrice,
           providerEarnings: booking.providerEarnings,
           payoutCents: providerPayoutCents(booking, providerSubtotals.get(booking.id)),
-          serviceDuration: booking.serviceDuration,
+          estimatedDurationMinutes: durations.get(booking.id),
+          serviceDuration: durations.get(booking.id),
           customerFirstName: customer?.name?.split(" ")[0] || null,
           vehicleLabel: vehicle
             ? `${vehicle.year} ${vehicle.make} ${vehicle.model}${vehicle.color ? ` · ${vehicle.color}` : ""}`
@@ -1165,20 +1186,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     if (!req.user) return res.sendStatus(401);
 
     try {
-      const vehicleData = insertVehicleSchema.parse({
-        ...req.body,
-        userId: req.user.id
-      });
-      
-      // Remove id from vehicle data since it's auto-generated
-      const { id, ...vehicleWithoutId } = vehicleData;
-      
-      const newVehicle = await storage.createVehicle(vehicleWithoutId);
-      res.status(201).json(newVehicle);
-    } catch (error) {
-      console.error("Error creating vehicle:", error instanceof Error ? error.message : String(error));
-      res.status(400).json({ error: error instanceof Error ? error.message : "An error occurred" });
-    }
+      const vehicle = await storage.createVehicle({ ...createCar.parse(req.body), userId: req.user.id });
+      res.status(201).json(vehicle);
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   app.patch("/api/vehicles/:id", resolveUserFromBearer, async (req, res) => {
@@ -1200,25 +1210,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     }
     
     try {
-      const updates = insertVehicleSchema
-        .pick({
-          year: true,
-          make: true,
-          model: true,
-          color: true,
-          licensePlate: true,
-          notes: true,
-        })
-        .partial()
-        .parse(req.body);
-      if (Object.keys(updates).length === 0) {
-        return res.status(400).json({ error: "At least one editable vehicle field is required" });
-      }
-      const updatedVehicle = await storage.updateVehicle(id, updates);
-      res.json(updatedVehicle);
-    } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "An error occurred" });
-    }
+      const updated = await storage.updateVehicle(id, editCar.parse(req.body), req.user.id);
+      res.json(updated);
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   app.delete("/api/vehicles/:id", resolveUserFromBearer, async (req, res) => {
@@ -1239,12 +1233,10 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       return res.status(403).send("Access denied");
     }
     
-    const result = await storage.deleteVehicle(id);
-    if (result) {
-      res.json({ success: true });
-    } else {
-      res.status(500).json({ error: "Failed to delete vehicle" });
-    }
+    try {
+      await storage.deleteVehicle(id, req.user.id);
+      res.json({success: true});
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   // Saved address endpoints
@@ -1257,18 +1249,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
   app.post("/api/addresses", resolveUserFromBearer, async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     try {
-      const { label, address, isDefault } = req.body;
-      if (!label || !address) return res.status(400).json({ error: "label and address are required" });
-      const addr = await storage.createSavedAddress({
-        userId: req.user.id,
-        label: String(label).toLowerCase(),
-        address: String(address),
-        isDefault: Boolean(isDefault),
-      });
+      const addr = await storage.createSavedAddress({ ...readAddress(req.body), userId: req.user.id });
       res.status(201).json(addr);
-    } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "An error occurred" });
-    }
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   app.patch("/api/addresses/:id", resolveUserFromBearer, async (req, res) => {
@@ -1278,16 +1261,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     const ownedAddress = (await storage.getSavedAddresses(req.user.id)).find(address => address.id === id);
     if (!ownedAddress) return res.status(404).json({ error: "Address not found" });
     try {
-      const { label, address, isDefault } = req.body;
-      const updated = await storage.updateSavedAddress(id, {
-        ...(label !== undefined ? { label: String(label).toLowerCase() } : {}),
-        ...(address !== undefined ? { address: String(address) } : {}),
-        ...(isDefault !== undefined ? { isDefault: Boolean(isDefault) } : {}),
-      });
+      const updated = await storage.updateSavedAddress(id, readAddress(req.body, ownedAddress), req.user.id);
       res.json(updated);
-    } catch (error) {
-      res.status(400).json({ error: error instanceof Error ? error.message : "An error occurred" });
-    }
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   app.delete("/api/addresses/:id", resolveUserFromBearer, async (req, res) => {
@@ -1296,8 +1272,10 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     if (isNaN(id)) return res.status(400).send("Invalid ID");
     const ownedAddress = (await storage.getSavedAddresses(req.user.id)).find(address => address.id === id);
     if (!ownedAddress) return res.status(404).json({ error: "Address not found" });
-    await storage.deleteSavedAddress(id);
-    res.sendStatus(204);
+    try {
+      await storage.deleteSavedAddress(id, req.user.id);
+      res.sendStatus(204);
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   // Services endpoints
@@ -1378,24 +1356,23 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
 
   app.get("/api/admin/bookings", isAdmin, async (req, res) => {
     try {
-      const bookings = await storage.getAdminDispatchBookings();
-      const allBookings = [];
-      
-      // Get all bookings and enrich with user/provider names
-      for (const booking of bookings) {
-        const customer = await storage.getUser(booking.userId);
-        const provider = booking.providerId ? await storage.getUser(booking.providerId) : null;
-        const service = await storage.getServiceById(booking.serviceId);
-        
-        allBookings.push({
-          ...booking,
-          customerName: customer?.name || customer?.username || 'Unknown Customer',
-          providerName: provider?.name || provider?.username || null,
-          serviceName: service?.name || 'Unknown Service'
-        });
-      }
-      
-      res.json(allBookings);
+      const bookings = await storage.getAdminDispatchBookings(req.query.includeHistory === "true");
+      if (!bookings.length) return res.json([]);
+      const ids = [...new Set(bookings.flatMap(b => b.providerId ? [b.userId, b.providerId] : [b.userId]))];
+      const [durations, accounts, catalog] = await Promise.all([
+        bookingDurations(bookings.map(b => b.id)),
+        db.select({id: accountTable.id, name: accountTable.name, username: accountTable.username})
+          .from(accountTable).where(inArray(accountTable.id, ids)),
+        storage.getServices(),
+      ]);
+      const names = new Map(accounts.map(user => [user.id, user.name || user.username]));
+      const serviceNames = new Map(catalog.map(service => [service.id, service.name]));
+      res.json(bookings.map(booking => ({
+        ...booking, estimatedDurationMinutes: durations.get(booking.id),
+        customerName: names.get(booking.userId) || "Unknown Customer",
+        providerName: booking.providerId ? names.get(booking.providerId) || null : null,
+        serviceName: serviceNames.get(booking.serviceId) || "Unknown Service",
+      })));
     } catch (error) {
       console.error("Error fetching admin bookings:", error);
       res.status(500).json({ error: "Failed to fetch bookings" });
@@ -1622,55 +1599,21 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         return res.status(400).json({ error: "Invalid booking ID" });
       }
       
-      // Read the prior status only to suppress duplicate notifications on
-      // retried admin cancellations; the mutation behavior is unchanged.
-      const existing = await storage.getBookingById(bookingId);
-      const updatedBooking = await storage.updateBookingStatus(bookingId, 'cancelled');
-      if (existing && existing.status !== 'cancelled') {
-        void notifyBookingCustomer("cancelled", updatedBooking);
-      }
-      res.json(updatedBooking);
-    } catch (error) {
-      console.error("Error cancelling booking:", error);
-      res.status(500).json({ error: "Failed to cancel booking" });
-    }
+      const result = await cancelBooking(bookingId, { admin: true });
+      if (result.newlyCancelled) void notifyBookingCustomer("cancelled", result.booking);
+      return res.json(result.booking);
+    } catch (error) { return nativeContractError(res, error); }
   });
 
-  // Customer-facing booking cancellation
   app.patch("/api/bookings/:id/cancel", resolveUserFromBearer, async (req, res) => {
     if (!req.user) return res.status(401).json({ error: "Unauthorized" });
     try {
-      const bookingId = parseInt(req.params.id);
-      if (isNaN(bookingId)) return res.status(400).json({ error: "Invalid booking ID" });
-      const booking = await storage.getBookingById(bookingId);
-      if (!booking) return res.status(404).json({ error: "Booking not found" });
-      if (booking.userId !== req.user.id) return res.status(403).json({ error: "Forbidden" });
-      if (booking.status === "awaiting_payment" || (booking.status === "cancelled" && !booking.isPaid && booking.paymentStatus === "payment_cancelled")) {
-        const result = await cancelUnpaidNativeBooking(req.user.id, bookingId);
-        if (result.newlyCancelled) void notifyBookingCustomer("cancelled", result.booking);
-        return res.json(result.booking);
-      }
-      if (!["pending", "confirmed"].includes(booking.status)) {
-        return res.status(409).json({ error: "Booking cannot be cancelled in its current state" });
-      }
-      // Enforce 2-hour cancellation policy
-      const bookingSlot = booking.timeSlotId ? await storage.getTimeSlotById(booking.timeSlotId) : null;
-      if (bookingSlot?.date && bookingSlot?.startTime) {
-        const slotDateTime = new Date(`${bookingSlot.date}T${bookingSlot.startTime}`);
-        const twoHoursFromNow = new Date(Date.now() + 2 * 60 * 60 * 1000);
-        if (slotDateTime < twoHoursFromNow) {
-          return res.status(422).json({ error: "Cancellations within 2 hours of your appointment cannot be processed here. Please contact support at support@autodapr.com." });
-        }
-      }
-      const updated = await storage.updateBookingStatus(bookingId, "cancelled");
-      // Guard above rejects already-cancelled bookings, so this fires once.
-      void notifyBookingCustomer("cancelled", updated);
-      res.json(updated);
-    } catch (error) {
-      console.error("Error cancelling booking:", error);
-      if (error instanceof NativeContractError) return nativeContractError(res, error);
-      res.status(500).json({ error: "Failed to cancel booking" });
-    }
+      const bookingId = Number(req.params.id);
+      if (!Number.isSafeInteger(bookingId) || bookingId <= 0) return res.status(400).json({error: "Invalid booking ID"});
+      const result = await cancelBooking(bookingId, {customerId: req.user.id});
+      if (result.newlyCancelled) void notifyBookingCustomer("cancelled", result.booking);
+      return res.json(result.booking);
+    } catch (error) { return nativeContractError(res, error); }
   });
 
   // Service area pre-check — returns whether a lat/lng falls within our operating radius
@@ -1781,15 +1724,14 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       if (!eligibility?.result.eligible) {
         return res.status(403).json({ code: eligibility?.result.code ?? "PROVIDER_REQUIRED", error: "Provider is not eligible for marketplace jobs." });
       }
-      const provider = eligibility.user;
-
+      const provider = await dispatchProvider(db,req.user.id);
       const unassignedBookings = await storage.getUnassignedBookings();
-
-      const providerHasLocation = provider.latitude != null && provider.longitude != null;
-
-      // Filter out any jobs this provider has already passed on
-      const unseenBookings = unassignedBookings.filter((b) => {
-        return !providerHasPassed(b.previousProviders, req.user!.id);
+      const distances = new Map<number,number|null>();
+      const unseenBookings = unassignedBookings.filter(job => {
+        const offer = routeOffer(job,provider);
+        if (!offer) return false;
+        distances.set(job.id,offer.distanceMiles);
+        return true;
       });
 
       // Batch-load only safe service and vehicle summaries for visible jobs.
@@ -1805,34 +1747,24 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         ),
       ]);
 
-      const serviceSubtotals = await loadBookingServiceSubtotals(unseenBookings);
+      const [serviceSubtotals, durations] = await Promise.all([
+        loadBookingServiceSubtotals(unseenBookings), bookingDurations(unseenBookings.map(b => b.id)),
+      ]);
       const jobs = [];
       for (const booking of unseenBookings) {
-        const bookingHasLocation = booking.serviceLatitude != null && booking.serviceLongitude != null;
-
         const vehicle = booking.vehicleId ? vehicleMap[booking.vehicleId] : null;
         const vehicleSummary = vehicle
           ? `${vehicle.year} ${vehicle.make} ${vehicle.model}`
           : null;
 
-        const details = { serviceName: serviceMap[booking.serviceId]?.name ?? null, vehicleSummary, distanceMiles: null as number | null, serviceSubtotalCents: serviceSubtotals.get(booking.id) };
-
-        if (providerHasLocation && bookingHasLocation) {
-          const distance = calculateDistance(
-            provider.latitude!,
-            provider.longitude!,
-            booking.serviceLatitude!,
-            booking.serviceLongitude!
-          );
-          details.distanceMiles = Math.round(distance * 10) / 10;
-          if (distance > 15) continue;
-        } else if (bookingHasLocation) {
-          continue;
-        }
-        jobs.push(serializeAvailableJob(booking, details));
+        const details = { serviceName: serviceMap[booking.serviceId]?.name ?? null, vehicleSummary,
+          distanceMiles: distances.get(booking.id) ?? null, serviceSubtotalCents: serviceSubtotals.get(booking.id) };
+        // Providers see the market until they have actually claimed the booking.
+        const city = marketForZIP(requireServiceAddress(booking.serviceLocation))?.city ?? null;
+        jobs.push({ ...serializeAvailableJob({ ...booking, serviceDuration: durations.get(booking.id) ?? null }, details), city });
       }
 
-      res.json(jobs);
+      res.set("Cache-Control","no-store").json(jobs);
     } catch (error) {
       console.error("Error fetching available jobs:", error);
       res.status(500).json({ error: "Failed to fetch available jobs" });
@@ -1848,8 +1780,8 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       if (!eligibility?.result.eligible) {
         return res.status(403).json({ code: eligibility?.result.code ?? "PROVIDER_REQUIRED", error: "Provider is not eligible to accept marketplace jobs." });
       }
-      const bookingId = parseInt(req.params.bookingId);
-      if (isNaN(bookingId)) {
+      const bookingId = Number(req.params.bookingId);
+      if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
         return res.status(400).json({ error: "Invalid booking ID" });
       }
 
@@ -1860,7 +1792,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       }
 
       // Assign the job to this provider
-      const updatedBooking = await storage.assignBookingToProvider(bookingId, req.user.id, { acceptedByProvider: true });
+      const updatedBooking = await storage.assignBookingToProvider(bookingId, req.user.id, { acceptedByProvider: true, marketplace: true });
 
       // The atomic assignment guard means this runs exactly once per booking.
       void notifyBookingCustomer("assigned", updatedBooking);
@@ -1870,7 +1802,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
         type: 'job_accepted',
         bookingId: bookingId,
         providerId: req.user.id,
-        providerName: req.user.name || req.user.username
+        providerName: req.user.name?.trim() || null
       };
       
       sendBookingEvent(updatedBooking, notification);
@@ -1878,6 +1810,7 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
 
       res.json(updatedBooking);
     } catch (error) {
+      if (error instanceof NativeContractError) return nativeContractError(res,error);
       console.error("Error accepting job:", error);
       res.status(500).json({ error: "Failed to accept job" });
     }
@@ -1892,12 +1825,15 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       if (!eligibility?.result.eligible) {
         return res.status(403).json({ code: eligibility?.result.code ?? "PROVIDER_REQUIRED", error: "Provider is not eligible to pass marketplace jobs." });
       }
-      const bookingId = parseInt(req.params.bookingId);
-      if (isNaN(bookingId)) {
+      const bookingId = Number(req.params.bookingId);
+      if (!Number.isSafeInteger(bookingId) || bookingId <= 0) {
         return res.status(400).json({ error: "Invalid booking ID" });
       }
 
-      // Add this provider to the rejected list for this booking
+      const offer = await storage.getBookingById(bookingId);
+      if (!offer || !routeOffer(offer, await dispatchProvider(db,req.user.id))) {
+        return res.status(409).json({code:"JOB_UNAVAILABLE", error:"Job is no longer available"});
+      }
       await passMarketplaceBooking(bookingId, req.user.id);
       
       res.json({ success: true, message: "Job rejected" });
@@ -1906,18 +1842,6 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       res.status(409).json({ code: "JOB_UNAVAILABLE", error: "Job is no longer available" });
     }
   });
-
-  // Helper function to calculate distance between two coordinates
-  function calculateDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
-    const R = 3959; // Earth's radius in miles
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-              Math.sin(dLon/2) * Math.sin(dLon/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    return R * c;
-  }
 
   // Test Stripe connection endpoint
   app.get("/api/test-stripe", async (req, res) => {
@@ -2312,6 +2236,12 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       try {
         if (event.type === "payment_intent.succeeded" || event.type === "payment_intent.canceled" || event.type === "payment_intent.payment_failed") {
           const intent = event.data.object;
+          if (process.env.APP_ENV === "staging" && intent.metadata?.contract === tipContract) {
+            if (event.type === "payment_intent.succeeded") {
+              await receiveTip(intent);
+            }
+            return res.sendStatus(200);
+          }
           if (intent.metadata.contract === "native_payment_sheet_v1") {
             const bookingId = Number(intent.metadata.bookingId);
             if (!Number.isSafeInteger(bookingId) || bookingId <= 0) return res.sendStatus(400);
@@ -2326,7 +2256,13 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
               currency: "usd", customerId: owner?.stripeCustomerId ?? null });
             if (!checked.valid) return res.sendStatus(409);
             // A declined card remains retryable on this same intent.
-            if (event.type === "payment_intent.payment_failed") return res.sendStatus(200);
+            if (event.type === "payment_intent.payment_failed") {
+              if (booking.quoteId) {
+                const failure = await claimRebookPaymentFailure(booking.userId, booking.quoteId);
+                if (failure) console.info("[Rebooking]", JSON.stringify(failure));
+              }
+              return res.sendStatus(200);
+            }
           }
         }
         if (event.type === 'payment_intent.succeeded') {
@@ -2348,10 +2284,16 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
             await refundReferralCreditsForFailedPayment(
               bookingId,
               event.type === 'payment_intent.canceled' ? 'payment_cancelled' : 'payment_failed',
+              intent.metadata?.contract === 'native_payment_sheet_v1' ? intent.id : undefined,
             );
           }
         }
 
+        if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired" ||
+            event.type === "checkout.session.async_payment_failed") {
+          // A web tip has its own confirmation flow, separate from service payment and credits.
+          if (process.env.APP_ENV === "staging" && event.data.object.metadata?.isTip === "true") return res.sendStatus(200);
+        }
         if (event.type === 'checkout.session.completed') {
           const session = event.data.object as import('stripe').Stripe.Checkout.Session;
           const bookingId = session.metadata?.bookingId ? parseInt(session.metadata.bookingId) : null;
@@ -2376,6 +2318,61 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
       }
     }
   );
+
+  if (process.env.APP_ENV === "staging") {
+    const aftercareError = (res: Response, error: unknown) => {
+      if (error instanceof NativeContractError || error instanceof z.ZodError) return nativeContractError(res, error);
+      return res.status(503).json({ code: "REVIEW_UNAVAILABLE", error: "Refresh your receipt before trying again." });
+    };
+    const visitID = z.coerce.number().int().positive().safe();
+
+    app.post("/api/garage/bookings/:id/tip", resolveUserFromBearer, async (req, res) => {
+      if (!req.user) return res.sendStatus(401);
+      res.set("Cache-Control", "no-store");
+      try {
+        const result = await nativeTip(req.user.id, visitID.parse(req.params.id), tipCommand.parse(req.body));
+        res.json(result);
+      } catch (error) { aftercareError(res, error); }
+    });
+
+    app.post("/api/garage/wallet/setup", resolveUserFromBearer, async (req, res) => {
+      if (!req.user) return res.sendStatus(401);
+      res.set("Cache-Control", "no-store");
+      try {
+        const { requestID } = z.object({ requestID: z.string().uuid() }).strict().parse(req.body);
+        const gateway = testPayments();
+        const customer = await resolveOrCreateStripeCustomerId(req.user);
+        if (!customer) throw new NativeContractError(503, "WALLET_UNAVAILABLE", "Payment account unavailable.");
+        res.json(await setupGarageCard(req.user.id, customer, requestID, gateway));
+      } catch (error) { aftercareError(res, error); }
+    });
+
+    // Both clients share the booking lock, so a web tab cannot replace a native tip in progress.
+    app.post(["/api/bookings/:id/tip", "/api/bookings/:id/tip/confirm"], resolveUserFromBearer, async (req, res) => {
+      if (!req.user) return res.sendStatus(401);
+      res.set("Cache-Control", "no-store");
+      try {
+        const cents = req.path.endsWith("/confirm") ? undefined : tipCents.parse(req.body?.tipAmountCents);
+        const result = await webTip(req.user.id, visitID.parse(req.params.id), cents);
+        if ("alreadyPaid" in result) return res.status(409).json({ error: "Tip already paid." });
+        res.json(result);
+      } catch (error) { aftercareError(res, error); }
+    });
+
+    app.post("/api/bookings/:id/rating", resolveUserFromBearer, async (req, res) => {
+      if (!req.user) return res.sendStatus(401);
+      res.set("Cache-Control", "no-store");
+      try {
+        const { row, created } = await rateGarageVisit(req.user.id, visitID.parse(req.params.id), reviewInput.parse(req.body));
+        if (created && row.providerId) {
+          void realtime.sendToUsers([row.providerId], { type: "rating_received",
+            booking: { id: row.id, rating: row.rating, ratingComment: row.ratingComment } });
+        }
+        const pro = row.providerId ? await storage.getUser(row.providerId) : undefined;
+        res.json({ ...customerVisit(row), providerName: pro?.name?.trim() || null });
+      } catch (error) { aftercareError(res, error); }
+    });
+  }
 
   // Rating endpoint
   app.post('/api/bookings/:id/rating', resolveUserFromBearer, async (req, res) => {
@@ -2585,12 +2582,10 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     try {
       const existing = await loadProviderMutableBooking(req, res, id);
       if (!existing) return;
-      const { baseDurationMinutes = 60 } = req.body;
       const booking = await transitionBookingLifecycle(lifecycleDependencies, {
         booking: existing,
         action: "arrived",
         actor: { type: "provider", id: req.user!.id },
-        baseDurationMinutes,
         allowProviderArrivalShortcut: true,
       });
       res.json(booking);
@@ -2750,6 +2745,11 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     }
     
     try {
+      const assignment = await storage.getBookingById(id);
+      if (!assignment || assignment.providerId !== req.user.id || assignment.status !== "assigned" ||
+          !routeOffer({...assignment,providerId:null,status:"confirmed"}, await dispatchProvider(db,req.user.id))) {
+        return res.status(409).json({code:"JOB_UNAVAILABLE",error:"This assignment is unavailable."});
+      }
       const booking = await storage.acceptBooking(id, req.user.id);
       
       // Notify the customer about the accepted booking
@@ -2783,37 +2783,9 @@ export function registerRoutes(app: Express, auth: { verifyToken?: (token: strin
     try {
       const booking = await storage.rejectBooking(id, req.user.id);
       
-      // Find a new provider for this booking
-      if (booking.serviceLatitude && booking.serviceLongitude) {
-        // Get nearby providers (within 20km) who haven't rejected the booking
-        const providers = await storage.getNearbyProviders(
-          booking.serviceLatitude, 
-          booking.serviceLongitude, 
-          20
-        );
-        
-        // Filter out providers who have already rejected this booking
-        const previousProviders = Array.isArray(booking.previousProviders) 
-          ? booking.previousProviders as number[]
-          : [];
-        
-        const eligibleProviders = providers.filter(p => 
-          !previousProviders.includes(p.id)
-        );
-        
-        // Assign to the first eligible provider if available
-        if (eligibleProviders.length > 0) {
-          const newProvider = eligibleProviders[0];
-          await storage.assignBookingToProvider(booking.id, newProvider.id);
-          
-          // Notify the new provider
-          void realtime.sendToUsers([newProvider.id], {
-            type: 'new_assignment',
-            bookingId: booking.id
-          });
-        }
-      }
-      
+      // A declined trip re-enters the filtered marketplace, excluding the prior pro.
+      void realtime.notifyMarketplace("available_jobs_changed");
+      sendBookingEvent(booking,{type:"matching",bookingId:id});
       res.json(booking);
     } catch (error) {
       res.status(400).send(error instanceof Error ? error.message : 'Failed to reject booking');
